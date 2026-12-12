@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>Guardião Kids — Tela do Filho</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <style>
+    .quiz-option {
+      display: block;
+      width: 100%;
+      text-align: left;
+      padding: 13px 14px;
+      margin-top: 8px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0b1325;
+      color: var(--text);
+      font-size: 0.95rem;
+      cursor: pointer;
+    }
+    .quiz-option.selected {
+      border-color: var(--primary);
+      background: rgba(56, 189, 248, 0.18);
+      font-weight: 700;
+    }
+    .question-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      margin-bottom: 14px;
+    }
+    .q-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    .q-prompt {
+      font-size: 1.05rem;
+      font-weight: 600;
+      margin-bottom: 10px;
+    }
+    .castigo-box {
+      background: rgba(153, 27, 27, 0.35);
+      border: 1px solid rgba(239, 68, 68, 0.75);
+      border-radius: 14px;
+      padding: 18px;
+      margin-bottom: 14px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <!-- Conectar com Código de Pareamento -->
+  <div id="pair-view" class="auth-screen">
+    <div class="auth-card">
+      <div class="brand-logo">
+        <img src="/static/icon.svg" alt="Guardião Kids" width="52" height="52" />
+        <div>
+          <h1>Área do Filho</h1>
+          <p>Responder atividades e tarefas</p>
+        </div>
+      </div>
+      <form id="pair-form">
+        <label for="pair-code-input">Código de Pareamento (pegue no Painel dos Pais)</label>
+        <input id="pair-code-input" type="text" placeholder="Ex: A7K9P2" style="text-transform:uppercase;letter-spacing:2px;font-weight:700;" required />
+        <button type="submit" class="btn btn-primary btn-full">Conectar</button>
+        <p id="pair-error" class="error-text hidden"></p>
+      </form>
+    </div>
+  </div>
+
+  <!-- Painel do Filho -->
+  <div id="child-view" class="hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <img src="/static/icon.svg" alt="Logo" width="32" height="32" />
+        <div>
+          <strong id="child-hello">Olá!</strong>
+          <span class="subtitle" id="child-time-badge">Carregando saldo...</span>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <button id="btn-child-refresh" class="btn btn-sm btn-ghost">🔄</button>
+        <button id="btn-child-disconnect" class="btn btn-sm btn-ghost">Trocar</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="child-castigo-banner" class="castigo-box hidden">
+        <h2>🔒 CELULAR DE CASTIGO</h2>
+        <p id="child-castigo-reason" style="margin-top:6px;"></p>
+      </div>
+
+      <!-- Tela Lista de Atividades -->
+      <div id="home-section">
+        <nav class="subtabs">
+          <button class="subtab active" data-ctab="quizzes">🧠 Atividades da IA</button>
+          <button class="subtab" data-ctab="tasks">📸 Tarefas com Foto</button>
+          <button class="subtab" data-ctab="results">🏆 Minhas Notas</button>
+        </nav>
+
+        <section id="ctab-quizzes" class="cards-stack"></section>
+        <section id="ctab-tasks" class="cards-stack hidden"></section>
+        <section id="ctab-results" class="cards-stack hidden"></section>
+      </div>
+
+      <!-- Tela Respondendo Atividade da IA -->
+      <div id="quiz-runner-section" class="hidden">
+        <div class="card">
+          <div class="hero-header">
+            <div>
+              <h2 id="runner-title">Atividade</h2>
+              <p class="meta-line" id="runner-subtitle"></p>
+            </div>
+            <button id="btn-cancel-quiz" class="btn btn-sm btn-ghost">← Voltar</button>
+          </div>
+          <div class="progress-track" style="margin-top:12px;">
+            <div id="runner-progress-fill" class="progress-fill" style="width:0%;background:#38bdf8;"></div>
+          </div>
+          <p id="runner-progress-text" class="hint-text" style="margin-top:6px;">0 respondidas</p>
+        </div>
+
+        <div id="runner-questions"></div>
+
+        <button id="btn-submit-quiz" class="btn btn-success btn-lg btn-full" style="margin-bottom:32px;">
+          🚀 FINALIZAR E CORRIGIR COM IA
+        </button>
+      </div>
+
+      <!-- Tela Resultado Imediato da Correção -->
+      <div id="quiz-result-section" class="hidden">
+        <div class="card">
+          <h2>🎉 Atividade Corrigida pela IA!</h2>
+          <div id="result-summary-wrap"></div>
+          <button id="btn-back-from-result" class="btn btn-primary btn-full">Voltar para Minhas Atividades</button>
+        </div>
+        <div id="result-details-wrap"></div>
+      </div>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/filho.js"></script>
+</body>
+</html>

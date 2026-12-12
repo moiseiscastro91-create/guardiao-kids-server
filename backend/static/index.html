@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>Guardião Kids — Painel dos Pais</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Tela de Login -->
+  <div id="login-view" class="auth-screen">
+    <div class="auth-card">
+      <div class="brand-logo">
+        <img src="/static/icon.svg" alt="Guardião Kids" width="56" height="56" />
+        <div>
+          <h1>Guardião Kids</h1>
+          <p>Painel de Controle Parental</p>
+        </div>
+      </div>
+      <form id="login-form">
+        <label for="pin-input">PIN do Responsável</label>
+        <input id="pin-input" type="password" inputmode="numeric" placeholder="Digite o PIN (inicial: 1234)" required autocomplete="current-password" />
+        <button type="submit" class="btn btn-primary btn-full">Entrar no Painel</button>
+        <p id="login-error" class="error-text hidden"></p>
+      </form>
+      <p class="hint-text">Dica: adicione este site à tela inicial do celular para usar como app.</p>
+    </div>
+  </div>
+
+  <!-- Painel Principal -->
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <img src="/static/icon.svg" alt="Logo" width="32" height="32" />
+        <div>
+          <strong id="parent-title">Guardião Kids</strong>
+          <span class="subtitle">Controle em tempo real</span>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <a href="/filho" target="_blank" class="btn btn-sm btn-ghost" style="text-decoration:none;">📱 Tela Filho</a>
+        <button id="btn-ai-config" class="btn btn-sm btn-ghost" title="Configurar Motor de IA">🤖 IA</button>
+        <button id="btn-add-child" class="btn btn-sm btn-primary">+ Filho</button>
+        <button id="btn-settings" class="btn btn-sm btn-ghost" title="Configurações">⚙ PIN</button>
+        <button id="btn-logout" class="btn btn-sm btn-ghost">Sair</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Aviso PIN Padrão -->
+      <div id="default-pin-banner" class="alert-banner hidden">
+        <span>⚠ Você ainda está usando o PIN inicial <strong>1234</strong>. Clique em <strong>⚙ PIN</strong> para alterar.</span>
+      </div>
+
+      <!-- Barra de seleção de filhos -->
+      <section class="children-bar" id="children-tabs"></section>
+
+      <!-- Estado vazio (nenhum filho cadastrado) -->
+      <section id="empty-state" class="card empty-card hidden">
+        <h2>Nenhum celular cadastrado ainda</h2>
+        <p>Cadastre o perfil do seu filho para gerar o código de pareamento e começar a controlar tempo, tarefas e bloqueios.</p>
+        <button id="btn-empty-add" class="btn btn-primary">+ Cadastrar Primeiro Filho</button>
+      </section>
+
+      <!-- Área do Filho Selecionado -->
+      <div id="child-dashboard" class="hidden">
+        <!-- Card Principal: Status + Castigo + Tempo -->
+        <section class="card hero-card" id="hero-card">
+          <div class="hero-header">
+            <div>
+              <div class="name-row">
+                <h2 id="child-name-display">-</h2>
+                <span id="online-badge" class="badge badge-muted">Offline</span>
+              </div>
+              <p class="meta-line" id="child-meta-line">Aguardando pareamento...</p>
+            </div>
+            <div class="pair-box">
+              <span class="pair-label">Código Pareamento</span>
+              <strong id="pair-code-display" class="pair-code">------</strong>
+              <button id="btn-regen-code" class="link-btn">Novo código</button>
+            </div>
+          </div>
+
+          <!-- Status de Blindagem -->
+          <div class="shield-row">
+            <span id="pill-owner" class="shield-pill">Device Owner: --</span>
+            <span id="pill-access" class="shield-pill">Acessibilidade (Shorts): --</span>
+            <span id="pill-vpn" class="shield-pill">Filtro DNS/VPN (+18): --</span>
+          </div>
+
+          <!-- Grid Tempo + Castigo -->
+          <div class="control-grid">
+            <div class="time-panel">
+              <span class="section-kicker">TEMPO DE TELA RESTANTE</span>
+              <div id="time-display" class="big-timer">00:00</div>
+              <div class="quick-buttons">
+                <button class="btn btn-sm btn-danger-soft" data-delta="-30">-30m</button>
+                <button class="btn btn-sm btn-danger-soft" data-delta="-15">-15m</button>
+                <button class="btn btn-sm btn-ghost" id="btn-zero-time">Zerar</button>
+                <button class="btn btn-sm btn-success-soft" data-delta="15">+15m</button>
+                <button class="btn btn-sm btn-success-soft" data-delta="30">+30m</button>
+                <button class="btn btn-sm btn-success-soft" data-delta="60">+1h</button>
+              </div>
+              <div class="custom-time-row">
+                <input id="custom-minutes-input" type="number" min="-1440" max="1440" placeholder="Minutos (ex: 45 ou -20)" />
+                <button id="btn-apply-delta" class="btn btn-sm btn-primary">Somar/Tirar</button>
+                <button id="btn-apply-set" class="btn btn-sm btn-ghost">Definir</button>
+              </div>
+            </div>
+
+            <div class="punish-panel" id="punish-panel">
+              <span class="section-kicker">BLOQUEIO GERAL (CASTIGO)</span>
+              <p id="punish-status-text" class="punish-status">Celular liberado conforme saldo de tempo.</p>
+              <input id="punish-reason-input" type="text" placeholder="Motivo do castigo (opcional, ex: Não arrumou o quarto)" />
+              <button id="btn-toggle-punish" class="btn btn-danger btn-lg btn-full">
+                🔒 BLOQUEAR TOTAL (CASTIGO)
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Abas de Gestão -->
+        <nav class="subtabs">
+          <button class="subtab active" data-tab="proofs">
+            📸 Provas <span id="pending-badge" class="count-badge hidden">0</span>
+          </button>
+          <button class="subtab" data-tab="ai">
+            🤖 Agente IA (Estudos) <span id="ai-pending-badge" class="count-badge hidden">0</span>
+          </button>
+          <button class="subtab" data-tab="tasks">✅ Tarefas & Tempos</button>
+          <button class="subtab" data-tab="filters">🛡 Bloqueios +18 / Shorts</button>
+          <button class="subtab" data-tab="logs">📜 Histórico</button>
+        </nav>
+
+        <!-- TAB 1: Provas Enviadas -->
+        <section id="tab-proofs" class="tab-content active">
+          <div id="proofs-list" class="cards-stack"></div>
+        </section>
+
+        <!-- TAB IA: Agente IA de Estudos (Geração + Correção + Taxa de Acerto) -->
+        <section id="tab-ai" class="tab-content hidden">
+          <div class="card">
+            <div class="hero-header" style="margin-bottom:10px;">
+              <div>
+                <h3>🤖 Agente IA — Criar Atividade de Estudo</h3>
+                <p class="meta-line" id="ai-engine-banner">Motor ativo: Automático (Gemini / Ollama / OpenAI + Offline)</p>
+              </div>
+              <button type="button" id="btn-open-ai-settings-inline" class="btn btn-sm btn-ghost">⚙ Configurar Motor IA</button>
+            </div>
+
+            <form id="generate-quiz-form" class="form-grid">
+              <div>
+                <label for="ai-subject">Matéria</label>
+                <select id="ai-subject">
+                  <option value="Matemática">Matemática</option>
+                  <option value="Português">Português</option>
+                  <option value="Ciências">Ciências</option>
+                  <option value="História">História</option>
+                  <option value="Geografia">Geografia</option>
+                  <option value="Inglês">Inglês</option>
+                  <option value="Personalizada">Outra matéria...</option>
+                </select>
+              </div>
+              <div>
+                <label for="ai-grade">Série / Nível</label>
+                <select id="ai-grade">
+                  <option value="1º ano">1º ano Fundamental</option>
+                  <option value="2º ano">2º ano Fundamental</option>
+                  <option value="3º ano">3º ano Fundamental</option>
+                  <option value="4º ano">4º ano Fundamental</option>
+                  <option value="5º ano" selected>5º ano Fundamental</option>
+                  <option value="6º ano">6º ano Fundamental</option>
+                  <option value="7º ano">7º ano Fundamental</option>
+                  <option value="8º ano">8º ano Fundamental</option>
+                  <option value="9º ano">9º ano Fundamental</option>
+                  <option value="Ensino Médio">Ensino Médio</option>
+                </select>
+              </div>
+
+              <div id="ai-custom-subject-wrap" class="span-2 hidden">
+                <label for="ai-custom-subject">Qual matéria?</label>
+                <input id="ai-custom-subject" type="text" placeholder="Ex: Física, Redação, Educação Financeira..." />
+              </div>
+
+              <div>
+                <label for="ai-count">Quantidade de questões</label>
+                <input id="ai-count" type="number" min="3" max="30" value="15" required />
+              </div>
+              <div>
+                <label for="ai-reward">Tempo que vale (minutos)</label>
+                <input id="ai-reward" type="number" min="1" max="600" value="40" required />
+              </div>
+
+              <div>
+                <label for="ai-format">Formato das questões</label>
+                <select id="ai-format">
+                  <option value="mixed" selected>Misto (Múltipla escolha + Abertas)</option>
+                  <option value="multiple_choice">Apenas Múltipla Escolha (A-D)</option>
+                  <option value="open">Apenas Abertas (digitadas)</option>
+                </select>
+              </div>
+              <div>
+                <label for="ai-min-acc">Meta orientativa de acerto (%)</label>
+                <input id="ai-min-acc" type="number" min="0" max="100" value="70" />
+              </div>
+
+              <div class="span-2">
+                <label for="ai-topic">Tema específico (opcional)</label>
+                <input id="ai-topic" type="text" placeholder="Ex: Tabuada e divisão, Frações, Uso dos porquês, Interpretação de texto..." />
+              </div>
+
+              <button type="submit" id="btn-generate-quiz" class="btn btn-primary btn-lg span-2">
+                ✨ Gerar Questões com Agente IA e Enviar ao Filho
+              </button>
+            </form>
+          </div>
+
+          <h3 class="section-heading">📊 Resultados Corrigidos pela IA (Sua Aprovação)</h3>
+          <div id="ai-attempts-list" class="cards-stack"></div>
+
+          <h3 class="section-heading" style="margin-top:18px;">📚 Atividades de Estudo Criadas</h3>
+          <div id="ai-quizzes-list" class="cards-stack"></div>
+        </section>
+
+        <!-- TAB 2: Tarefas (CRUD + Editar Minutos) -->
+        <section id="tab-tasks" class="tab-content hidden">
+          <div class="card">
+            <h3>Nova Tarefa / Atividade</h3>
+            <form id="create-task-form" class="form-grid">
+              <input id="task-title" type="text" placeholder="Ex: Lavar a louça, Fazer lição de matemática..." required />
+              <input id="task-reward" type="number" min="1" max="600" value="30" placeholder="Minutos ganhos" required />
+              <input id="task-desc" type="text" placeholder="Instruções do que mostrar na foto de prova (opcional)" class="span-2" />
+              <div class="checkbox-row span-2">
+                <label><input id="task-require-photo" type="checkbox" checked /> Exigir foto de prova</label>
+                <label><input id="task-repeatable" type="checkbox" checked /> Pode repetir todo dia</label>
+              </div>
+              <button type="submit" class="btn btn-primary span-2">+ Adicionar Tarefa</button>
+            </form>
+          </div>
+          <div id="tasks-list" class="cards-stack"></div>
+        </section>
+
+        <!-- TAB 3: Bloqueios +18, YouTube +18 e Shorts -->
+        <section id="tab-filters" class="tab-content hidden">
+          <div class="card">
+            <h3>Filtros de Conteúdo & Anti-Vício</h3>
+            <div class="toggle-list">
+              <label class="toggle-item">
+                <div>
+                  <strong>🔞 Bloquear páginas e sites +18</strong>
+                  <small>Ativa DNS Família travado (Device Owner) + VPN local bloqueando domínios adultos.</small>
+                </div>
+                <input type="checkbox" id="chk-adult" />
+              </label>
+              <label class="toggle-item">
+                <div>
+                  <strong>📺 Bloquear vídeos +18 no YouTube</strong>
+                  <small>Força Modo Restrito estrito do YouTube via DNS (restrict.youtube.com) no app e navegador.</small>
+                </div>
+                <input type="checkbox" id="chk-yt18" />
+              </label>
+              <label class="toggle-item">
+                <div>
+                  <strong>⛔ Bloquear YouTube Shorts</strong>
+                  <small>Fecha automaticamente a aba/player de Shorts mantendo vídeos normais do YouTube liberados.</small>
+                </div>
+                <input type="checkbox" id="chk-shorts" />
+              </label>
+              <label class="toggle-item">
+                <div>
+                  <strong>📱 Bloquear também Reels, TikTok e Kwai</strong>
+                  <small>Impede vídeos curtos viciantes no Instagram Reels, TikTok e Kwai.</small>
+                </div>
+                <input type="checkbox" id="chk-extra-shorts" />
+              </label>
+            </div>
+
+            <div class="extra-domains">
+              <label for="txt-blocked-domains"><strong>Domínios extras para bloquear</strong> (um por linha)</label>
+              <textarea id="txt-blocked-domains" rows="3" placeholder="Ex:&#10;tiktok.com&#10;kwai.com&#10;omegle.com"></textarea>
+
+              <label for="txt-allowed-packages"><strong>Apps sempre liberados mesmo sem tempo</strong> (pacotes Android, opcional)</label>
+              <textarea id="txt-allowed-packages" rows="2" placeholder="Ex: com.android.dialer"></textarea>
+            </div>
+
+            <button id="btn-save-filters" class="btn btn-primary btn-full">Salvar Configurações de Bloqueio</button>
+          </div>
+
+          <div class="card danger-zone">
+            <h3>Zona de Gerenciamento</h3>
+            <p>PIN de emergência para destravar o celular do filho fisicamente (sem internet): <strong id="emergency-pin-show">----</strong></p>
+            <button id="btn-delete-child" class="btn btn-danger-soft btn-sm">Remover perfil deste filho</button>
+          </div>
+        </section>
+
+        <!-- TAB 4: Histórico -->
+        <section id="tab-logs" class="tab-content hidden">
+          <div class="card">
+            <h3>Últimas Atividades</h3>
+            <div id="logs-list" class="logs-stack"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Modal: Adicionar Filho -->
+  <div id="modal-child" class="modal hidden">
+    <div class="modal-box">
+      <h3>Cadastrar Novo Filho</h3>
+      <form id="create-child-form">
+        <label>Nome do filho</label>
+        <input id="new-child-name" type="text" placeholder="Ex: Lucas" required />
+        <label>Tempo inicial disponível (minutos)</label>
+        <input id="new-child-minutes" type="number" min="0" max="1440" value="60" required />
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal>Cancelar</button>
+          <button type="submit" class="btn btn-primary">Criar Perfil</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Editar Tarefa -->
+  <div id="modal-edit-task" class="modal hidden">
+    <div class="modal-box">
+      <h3>Editar Tarefa e Tempo</h3>
+      <form id="edit-task-form">
+        <input type="hidden" id="edit-task-id" />
+        <label>Nome da atividade</label>
+        <input id="edit-task-title" type="text" required />
+        <label>Descrição / Instrução</label>
+        <input id="edit-task-desc" type="text" />
+        <label>Tempo que o filho ganha (minutos)</label>
+        <input id="edit-task-reward" type="number" min="1" max="600" required />
+        <div class="checkbox-row">
+          <label><input id="edit-task-photo" type="checkbox" /> Exigir foto de prova</label>
+          <label><input id="edit-task-repeat" type="checkbox" /> Repetível</label>
+          <label><input id="edit-task-active" type="checkbox" /> Ativa</label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal>Cancelar</button>
+          <button type="submit" class="btn btn-primary">Salvar Alterações</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Alterar PIN -->
+  <div id="modal-pin" class="modal hidden">
+    <div class="modal-box">
+      <h3>Alterar PIN do Responsável</h3>
+      <p class="hint-text">Este mesmo PIN destrava o painel e funciona como PIN de emergência no celular do filho.</p>
+      <form id="change-pin-form">
+        <label>Seu nome</label>
+        <input id="pin-parent-name" type="text" placeholder="Pai / Mãe" />
+        <label>PIN atual</label>
+        <input id="pin-current" type="password" inputmode="numeric" required />
+        <label>Novo PIN (mín. 4 dígitos)</label>
+        <input id="pin-new" type="password" inputmode="numeric" minlength="4" required />
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal>Cancelar</button>
+          <button type="submit" class="btn btn-primary">Atualizar PIN</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Configurar Motor de IA -->
+  <div id="modal-ai-settings" class="modal hidden">
+    <div class="modal-box modal-box-wide">
+      <h3>🤖 Configurar Motor do Agente IA</h3>
+      <p class="hint-text" style="margin-top:4px;">
+        Sem chave configurada, o <strong>Modo Offline</strong> já funciona imediatamente para Matemática, Português e matérias escolares.
+        Para questões ilimitadas sobre qualquer assunto e correção dissertativa avançada, conecte o <strong>Gemini (grátis)</strong> ou o <strong>Ollama local</strong>.
+      </p>
+      <form id="ai-settings-form">
+        <label for="cfg-ai-provider">Modo de operação</label>
+        <select id="cfg-ai-provider">
+          <option value="auto">Automático (Gemini → Ollama → OpenAI/Groq → Offline)</option>
+          <option value="gemini">Google Gemini API (Grátis no Google AI Studio)</option>
+          <option value="ollama">Ollama Local (Rodando no seu PC, 100% offline)</option>
+          <option value="openai_compat">OpenAI / Groq / OpenRouter</option>
+          <option value="offline">Apenas Modo Offline (sem internet/chave)</option>
+        </select>
+
+        <div class="ai-cfg-block">
+          <strong>Google Gemini (Recomendado — Chave grátis em aistudio.google.com)</strong>
+          <label for="cfg-gemini-key">Chave API Gemini <span id="cfg-gemini-status" class="badge badge-muted">Não definida</span></label>
+          <input id="cfg-gemini-key" type="password" placeholder="Cole sua chave AIza... (deixe vazio para manter atual)" />
+          <label for="cfg-gemini-model">Modelo Gemini</label>
+          <input id="cfg-gemini-model" type="text" value="gemini-2.5-flash" />
+        </div>
+
+        <div class="ai-cfg-block">
+          <strong>Ollama Local (No seu computador)</strong>
+          <label for="cfg-ollama-url">Endereço Ollama</label>
+          <input id="cfg-ollama-url" type="text" value="http://127.0.0.1:11434" />
+          <label for="cfg-ollama-model">Modelo Ollama <small id="cfg-ollama-detected"></small></label>
+          <input id="cfg-ollama-model" type="text" value="llama3.2" />
+        </div>
+
+        <div class="ai-cfg-block">
+          <strong>OpenAI / Groq / Compatível (Opcional)</strong>
+          <label for="cfg-openai-url">Base URL</label>
+          <input id="cfg-openai-url" type="text" value="https://api.groq.com/openai/v1" />
+          <label for="cfg-openai-key">API Key <span id="cfg-openai-status" class="badge badge-muted">Não definida</span></label>
+          <input id="cfg-openai-key" type="password" placeholder="gsk_... ou sk-..." />
+          <label for="cfg-openai-model">Modelo</label>
+          <input id="cfg-openai-model" type="text" value="llama-3.3-70b-versatile" />
+        </div>
+
+        <p id="ai-test-result" class="hint-text hidden"></p>
+
+        <div class="modal-actions">
+          <button type="button" id="btn-test-ai" class="btn btn-ghost">🔌 Testar Conexão</button>
+          <button type="button" class="btn btn-ghost" data-close-modal>Fechar</button>
+          <button type="submit" class="btn btn-primary">Salvar Config IA</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Editar Quiz IA -->
+  <div id="modal-edit-quiz" class="modal hidden">
+    <div class="modal-box">
+      <h3>Editar Atividade da IA</h3>
+      <form id="edit-quiz-form">
+        <input type="hidden" id="edit-quiz-id" />
+        <label>Título da atividade</label>
+        <input id="edit-quiz-title" type="text" required />
+        <label>Tempo de recompensa (minutos)</label>
+        <input id="edit-quiz-reward" type="number" min="1" max="600" required />
+        <label>Meta orientativa de acerto (%)</label>
+        <input id="edit-quiz-min-acc" type="number" min="0" max="100" required />
+        <div class="checkbox-row">
+          <label><input id="edit-quiz-active" type="checkbox" /> Disponível para o filho</label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal>Cancelar</button>
+          <button type="submit" class="btn btn-primary">Salvar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Zoom Foto Prova -->
+  <div id="modal-photo" class="modal hidden">
+    <div class="modal-photo-wrap">
+      <button class="btn btn-ghost close-photo" data-close-modal>✕ Fechar</button>
+      <img id="zoom-photo-img" src="" alt="Prova em tela cheia" />
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
