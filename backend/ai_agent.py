@@ -1595,13 +1595,16 @@ Responda APENAS com JSON:
     }, "offline"
 
 
-def generate_book_questions_with_ai(settings: dict, book_title: str) -> tuple[list[str], str]:
-    """Gera 3 perguntas rápidas sobre um livro físico para ajudar o pai a confirmar a leitura."""
+def generate_book_questions_with_ai(settings: dict, book_title: str, media_type: str = "book") -> tuple[list[str], str]:
+    """Gera 3 perguntas rápidas sobre um livro físico ou filme para ajudar o pai a confirmar o aprendizado."""
     title = (book_title or "").strip()
+    is_movie = media_type == "movie"
+    kind_noun = "filme" if is_movie else "livro"
+    action_verb = "assistiu ao filme" if is_movie else "leu o livro"
     if settings.get("provider", "auto") != "offline" and title:
-        prompt = f"""Crie EXATAMENTE 3 perguntas simples, diretas e amigáveis para uma criança de 9 anos responder sobre o livro "{title}".
-Se você conhecer esse livro, faça 3 perguntas específicas sobre personagens e acontecimentos reais do livro.
-Se não tiver certeza absoluta sobre os detalhes da edição, faça 3 perguntas inteligentes que qualquer pessoa que leu o livro consegue responder (sem inventar fatos falsos!).
+        prompt = f"""Crie EXATAMENTE 3 perguntas simples, diretas e amigáveis para uma criança de 9 anos responder sobre o {kind_noun} "{title}".
+Se você conhecer esse {kind_noun}, faça 3 perguntas específicas sobre personagens e acontecimentos reais do {kind_noun}.
+Se não tiver certeza absoluta sobre os detalhes, faça 3 perguntas inteligentes que qualquer pessoa que {action_verb} consegue responder (sem inventar fatos falsos!).
 
 Responda APENAS com JSON:
 {{
@@ -1618,6 +1621,13 @@ Responda APENAS com JSON:
                         return clean, prov
             except Exception:
                 pass
+
+    if is_movie:
+        return [
+            f"Quem é o personagem principal do filme '{title}' e o que ele queria fazer?",
+            "Qual foi o momento mais emocionante ou difícil do filme?",
+            "Como o filme terminou e qual lição ou parte você mais gostou?",
+        ], "offline"
 
     return [
         f"Quem é o personagem principal do livro '{title}' e como ele é?",

@@ -283,16 +283,45 @@ class CreateWritingTaskRequest(BaseModel):
 class CreateBookRequest(BaseModel):
     child_id: Optional[int] = None
     child_ids: Optional[list[int]] = None
+    media_type: str = Field(default="book", pattern="^(book|movie)$")
     title: str = Field(default="", max_length=160)
     total_pages: int = Field(default=0, ge=0, le=2000)
     instructions: str = Field(default="", max_length=400)
     minutes_per_session: int = Field(default=15, ge=1, le=300)
     completion_bonus_minutes: int = Field(default=45, ge=1, le=600)
+    qa_bonus_minutes: int = Field(default=60, ge=0, le=600)
     generate_ai_questions: bool = True
 
 
+class UpdateWritingTaskRequest(BaseModel):
+    child_id: Optional[int] = None
+    mode: Optional[str] = Field(default=None, pattern="^(copy|composition)$")
+    theme: Optional[str] = Field(default=None, min_length=2, max_length=160)
+    reference_text: Optional[str] = Field(default=None, max_length=5000)
+    min_lines: Optional[int] = Field(default=None, ge=3, le=60)
+    reward_minutes: Optional[int] = Field(default=None, ge=1, le=600)
+    is_active: Optional[bool] = None
+
+
+class UpdateBookRequest(BaseModel):
+    child_id: Optional[int] = None
+    media_type: Optional[str] = Field(default=None, pattern="^(book|movie)$")
+    title: Optional[str] = Field(default=None, max_length=160)
+    total_pages: Optional[int] = Field(default=None, ge=0, le=2000)
+    instructions: Optional[str] = Field(default=None, max_length=400)
+    minutes_per_session: Optional[int] = Field(default=None, ge=1, le=300)
+    completion_bonus_minutes: Optional[int] = Field(default=None, ge=1, le=600)
+    qa_bonus_minutes: Optional[int] = Field(default=None, ge=0, le=600)
+    regenerate_ai_questions: bool = False
+
+
 class UpdateQuizRequest(BaseModel):
+    child_id: Optional[int] = None
     title: Optional[str] = Field(default=None, min_length=1, max_length=140)
+    subject: Optional[str] = Field(default=None, min_length=2, max_length=80)
+    grade_level: Optional[str] = Field(default=None, max_length=40)
+    difficulty: Optional[str] = Field(default=None, pattern="^(easy|medium|hard)$")
+    topic: Optional[str] = Field(default=None, max_length=200)
     reward_minutes: Optional[int] = Field(default=None, ge=1, le=600)
     min_accuracy_pct: Optional[int] = Field(default=None, ge=0, le=100)
     is_active: Optional[bool] = None
@@ -313,7 +342,7 @@ class ReviewQuizAttemptRequest(BaseModel):
     action: str = Field(pattern="^(approve|reject)$")
     awarded_minutes: Optional[int] = Field(default=None, ge=0, le=600)
     feedback: str = Field(default="", max_length=400)
-    auto_next_math: bool = True
+    auto_next_math: bool = False
 
 
 class FetchTrainingLinkRequest(BaseModel):
@@ -541,9 +570,10 @@ def serialize_ai_settings_public(row) -> dict:
     return d
 
 
-def serialize_quiz(row, include_answers: bool = True) -> dict:
+def serialize_quiz(row, include_answers: bool = True, child_names: dict[int, str] | None = None) -> dict:
     d = dict(row)
     d["is_active"] = bool(d["is_active"])
+    d["child_name"] = (child_names or {}).get(d["child_id"], d.get("child_name") or "")
     questions = json.loads(d.pop("questions_json", "[]") or "[]")
     if not include_answers:
         safe_q = []
@@ -587,6 +617,8 @@ def serialize_writing_submission(row) -> dict:
 
 def serialize_book(row, child_names: dict[int, str] | None = None) -> dict:
     d = dict(row)
+    d["media_type"] = d.get("media_type") or "book"
+    d["qa_bonus_minutes"] = int(d.get("qa_bonus_minutes") if d.get("qa_bonus_minutes") is not None else 60)
     d["verification_questions"] = json.loads(d.pop("verification_questions_json", "[]") or "[]")
     total = max(1, int(d.get("total_pages") or 1))
     cur = min(total, max(0, int(d.get("current_page") or 0)))
@@ -599,7 +631,14 @@ def serialize_book(row, child_names: dict[int, str] | None = None) -> dict:
 
 def serialize_book_log(row) -> dict:
     d = dict(row)
+    d["book_media_type"] = d.get("book_media_type") or "book"
+    d["qa_bonus_requested"] = bool(d.get("qa_bonus_requested", 0))
+    d["book_qa_bonus_minutes"] = int(d.get("book_qa_bonus_minutes") or 0)
     d["qa_answers"] = json.loads(d.pop("qa_answers_json", "[]") or "[]")
+    raw_qs = d.pop("book_questions_json", None)
+    d["book_questions"] = json.loads(raw_qs or "[]") if raw_qs else []
+    qa_files = json.loads(d.pop("qa_audio_filenames_json", "[]") or "[]")
+    d["qa_audio_urls"] = [f"/api/uploads/{fn}" if fn else None for fn in qa_files]
     d["audio_url"] = f"/api/uploads/{d['audio_filename']}" if d.get("audio_filename") else None
     d["parent_audio_url"] = f"/api/uploads/{d['parent_audio_filename']}" if d.get("parent_audio_filename") else None
     return d
@@ -797,6 +836,7 @@ def parent_dashboard(_=Depends(require_parent)):
         book_log_rows = conn.execute(
             """
             SELECT bl.*, b.title AS book_title, b.total_pages AS book_total_pages,
+                   b.media_type AS book_media_type, b.qa_bonus_minutes AS book_qa_bonus_minutes,
                    b.verification_questions_json AS book_questions_json, c.name AS child_name
             FROM book_logs bl
             JOIN books b ON b.id = bl.book_id
@@ -845,7 +885,10 @@ def parent_dashboard(_=Depends(require_parent)):
             pending_queue.append({"kind": "writing", "id": ws["id"], "child_name": ws["child_name"], "title": f"Escrita: {ws['writing_theme']}", "minutes": ws["requested_minutes"], "submitted_at": ws["submitted_at"]})
     for bl in ser_book_logs:
         if bl["status"] == "pending":
-            lbl = "Livro concluído" if bl["entry_type"] == "final_summary" else f"Leitura pág. {bl['to_page']}"
+            if bl.get("book_media_type") == "movie":
+                lbl = "🎬 Filme concluído"
+            else:
+                lbl = "📖 Livro concluído" if bl["entry_type"] == "final_summary" else f"📖 Leitura pág. {bl['to_page']}"
             pending_queue.append({"kind": "book_log", "id": bl["id"], "child_name": bl["child_name"], "title": f"{lbl}: {bl['book_title']}", "minutes": bl["requested_minutes"], "submitted_at": bl["submitted_at"]})
     pending_queue.sort(key=lambda item: item["submitted_at"], reverse=True)
 
@@ -858,7 +901,7 @@ def parent_dashboard(_=Depends(require_parent)):
         "submissions": ser_subs,
         "logs": [dict(r) for r in log_rows],
         "ai_settings": serialize_ai_settings_public(ai_row) if ai_row else {},
-        "quizzes": [serialize_quiz(r, include_answers=True) for r in quiz_rows],
+        "quizzes": [serialize_quiz(r, include_answers=True, child_names=child_names) for r in quiz_rows],
         "quiz_attempts": ser_attempts,
         "training_library": [serialize_library_item(r) for r in library_rows],
         "trainings": [serialize_training(r, child_names) for r in training_rows],
@@ -1745,8 +1788,9 @@ def api_generate_quiz(payload: GenerateQuizRequest, _=Depends(require_parent)):
                 0,
                 f"Rascunho IA ({used_provider}, {payload.difficulty}) criado: {title} (+{payload.reward_minutes} min)",
             )
+            names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM children").fetchall()}
             created = conn.execute("SELECT * FROM quizzes WHERE id = ?", (cur.lastrowid,)).fetchone()
-            created_quizzes.append(serialize_quiz(created, include_answers=True))
+            created_quizzes.append(serialize_quiz(created, include_answers=True, child_names=names))
 
     if len(created_quizzes) == 1:
         return created_quizzes[0]
@@ -1831,8 +1875,9 @@ async def api_generate_quiz_from_photo(
                     now,
                 ),
             )
+            names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM children").fetchall()}
             created = conn.execute("SELECT * FROM quizzes WHERE id = ?", (cur.lastrowid,)).fetchone()
-            created_quizzes.append(serialize_quiz(created, include_answers=True))
+            created_quizzes.append(serialize_quiz(created, include_answers=True, child_names=names))
 
     return {"quizzes": created_quizzes}
 
@@ -1848,8 +1893,9 @@ def api_publish_quiz(quiz_id: int, _=Depends(require_parent)):
             (utc_now_iso(), quiz_id),
         )
         log_event(conn, quiz["child_id"], "quiz_published", 0, f"Atividade publicada para o filho: {quiz['title']}")
+        names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM children").fetchall()}
         updated = conn.execute("SELECT * FROM quizzes WHERE id = ?", (quiz_id,)).fetchone()
-    return serialize_quiz(updated, include_answers=True)
+    return serialize_quiz(updated, include_answers=True, child_names=names)
 
 
 @app.post("/api/parent/quizzes/{quiz_id}/questions/{question_id}/replace")
@@ -1883,8 +1929,9 @@ def api_replace_quiz_question(quiz_id: int, question_id: int, _=Depends(require_
             "UPDATE quizzes SET questions_json = ?, updated_at = ? WHERE id = ?",
             (json.dumps(questions, ensure_ascii=False), utc_now_iso(), quiz_id),
         )
+        names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM children").fetchall()}
         updated = conn.execute("SELECT * FROM quizzes WHERE id = ?", (quiz_id,)).fetchone()
-    return serialize_quiz(updated, include_answers=True)
+    return serialize_quiz(updated, include_answers=True, child_names=names)
 
 
 @app.put("/api/parent/quizzes/{quiz_id}/questions/{question_id}")
@@ -1917,8 +1964,9 @@ def api_edit_quiz_question(quiz_id: int, question_id: int, payload: EditQuestion
             "UPDATE quizzes SET questions_json = ?, updated_at = ? WHERE id = ?",
             (json.dumps(questions, ensure_ascii=False), utc_now_iso(), quiz_id),
         )
+        names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM children").fetchall()}
         updated = conn.execute("SELECT * FROM quizzes WHERE id = ?", (quiz_id,)).fetchone()
-    return serialize_quiz(updated, include_answers=True)
+    return serialize_quiz(updated, include_answers=True, child_names=names)
 
 
 @app.put("/api/parent/quizzes/{quiz_id}")
@@ -1928,6 +1976,9 @@ def api_update_quiz(quiz_id: int, payload: UpdateQuizRequest, _=Depends(require_
         if not existing:
             raise HTTPException(status_code=404, detail="Atividade de estudo não encontrada")
         data = payload.model_dump(exclude_none=True)
+        if "child_id" in data:
+            if not conn.execute("SELECT 1 FROM children WHERE id = ?", (data["child_id"],)).fetchone():
+                raise HTTPException(status_code=404, detail="Filho não encontrado")
         fields, values = [], []
         for key, value in data.items():
             if key == "is_active":
@@ -1940,8 +1991,9 @@ def api_update_quiz(quiz_id: int, payload: UpdateQuizRequest, _=Depends(require_
         values.append(utc_now_iso())
         values.append(quiz_id)
         conn.execute(f"UPDATE quizzes SET {', '.join(fields)} WHERE id = ?", values)
+        names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM children").fetchall()}
         updated = conn.execute("SELECT * FROM quizzes WHERE id = ?", (quiz_id,)).fetchone()
-    return serialize_quiz(updated, include_answers=True)
+    return serialize_quiz(updated, include_answers=True, child_names=names)
 
 
 @app.delete("/api/parent/quizzes/{quiz_id}")
@@ -2630,7 +2682,7 @@ async def api_review_quiz_attempt_media(
     action: str = Form(...),  # approve | reject
     awarded_minutes: Optional[int] = Form(default=None),
     feedback: str = Form(default=""),
-    auto_next_math: bool = Form(default=True),
+    auto_next_math: bool = Form(default=False),  # Mantido por compatibilidade; Ideia #15 desativou geração automática
     audio: Optional[UploadFile] = File(default=None),
     _=Depends(require_parent),
 ):
@@ -2640,9 +2692,6 @@ async def api_review_quiz_attempt_media(
     if audio is not None:
         audio_file, _ = await save_uploaded_media(audio, f"parent_quiz_{attempt_id}", "audio")
     now = utc_now_iso()
-    orig_quiz_dict = None
-    will_auto_math = False
-    next_diff_label = ""
     with get_conn() as conn:
         att = conn.execute(
             "SELECT a.*, q.title AS quiz_title, q.subject AS quiz_subject FROM quiz_attempts a JOIN quizzes q ON q.id = a.quiz_id WHERE a.id = ?",
@@ -2652,9 +2701,6 @@ async def api_review_quiz_attempt_media(
             raise HTTPException(status_code=404, detail="Resultado não encontrado")
         if att["status"] != "pending_review":
             raise HTTPException(status_code=400, detail="Este resultado já foi avaliado")
-        quiz_row = conn.execute("SELECT * FROM quizzes WHERE id = ?", (att["quiz_id"],)).fetchone()
-        orig_quiz_dict = dict(quiz_row) if quiz_row else None
-        will_auto_math = bool(auto_next_math and orig_quiz_dict and _is_math_subject(orig_quiz_dict.get("subject")))
 
         if action == "approve":
             mins = awarded_minutes if awarded_minutes is not None else att["requested_minutes"]
@@ -2679,9 +2725,8 @@ async def api_review_quiz_attempt_media(
                 """,
                 (feedback.strip() or "Revise com calma e tente novamente!", audio_file, now, attempt_id),
             )
-            # Se for Matemática com automação ligada, a IA cria uma NOVA prova de nível menor (não reativa a difícil!)
-            if not will_auto_math:
-                conn.execute("UPDATE quizzes SET is_active = 1, updated_at = ? WHERE id = ?", (now, att["quiz_id"]))
+            # Ideia #15: não gera nova atividade automática; ao pedir para refazer, reativa esta atividade
+            conn.execute("UPDATE quizzes SET is_active = 1, updated_at = ? WHERE id = ?", (now, att["quiz_id"]))
             log_event(conn, att["child_id"], "quiz_rejected", 0, f"Atividade IA devolvida: {att['quiz_title']}")
         updated = conn.execute(
             """
@@ -2695,15 +2740,10 @@ async def api_review_quiz_attempt_media(
             """,
             (attempt_id,),
         ).fetchone()
-        child_id_for_next = att["child_id"]
-
-    if will_auto_math and orig_quiz_dict:
-        _, next_diff_label = _compute_next_math_difficulty(orig_quiz_dict.get("difficulty"), action)
-        background_tasks.add_task(_auto_generate_next_math_quiz, child_id_for_next, orig_quiz_dict, action)
 
     out = serialize_quiz_attempt(updated)
-    out["auto_next_math_scheduled"] = will_auto_math
-    out["auto_next_difficulty_label"] = next_diff_label
+    out["auto_next_math_scheduled"] = False
+    out["auto_next_difficulty_label"] = ""
     return out
 
 
@@ -2739,6 +2779,33 @@ def api_create_writing_task(payload: CreateWritingTaskRequest, _=Depends(require
             row = conn.execute("SELECT * FROM writing_tasks WHERE id = ?", (cur.lastrowid,)).fetchone()
             created_list.append(serialize_writing_task(row, names))
     return created_list[0] if len(created_list) == 1 else {"writing_tasks": created_list}
+
+
+@app.put("/api/parent/study/writing/{writing_id}")
+def api_update_writing_task(writing_id: int, payload: UpdateWritingTaskRequest, _=Depends(require_parent)):
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM writing_tasks WHERE id = ?", (writing_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Atividade de escrita não encontrada")
+        data = payload.model_dump(exclude_none=True)
+        if "child_id" in data:
+            if not conn.execute("SELECT 1 FROM children WHERE id = ?", (data["child_id"],)).fetchone():
+                raise HTTPException(status_code=404, detail="Filho não encontrado")
+        fields, values = [], []
+        for k, v in data.items():
+            if k == "is_active":
+                v = 1 if v else 0
+            elif isinstance(v, str):
+                v = v.strip()
+            fields.append(f"{k} = ?")
+            values.append(v)
+        fields.append("updated_at = ?")
+        values.append(utc_now_iso())
+        values.append(writing_id)
+        conn.execute(f"UPDATE writing_tasks SET {', '.join(fields)} WHERE id = ?", values)
+        names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM children").fetchall()}
+        updated = conn.execute("SELECT * FROM writing_tasks WHERE id = ?", (writing_id,)).fetchone()
+    return serialize_writing_task(updated, names)
 
 
 @app.delete("/api/parent/study/writing/{writing_id}")
@@ -2882,7 +2949,7 @@ async def parent_review_writing_submission(
     return serialize_writing_submission(updated)
 
 
-# -------------------- Study: Leitura de Livro Físico --------------------
+# -------------------- Study: Leitura de Livro Físico e Filmes --------------------
 
 def _create_book_record(
     conn,
@@ -2894,31 +2961,44 @@ def _create_book_record(
     gen_ai: bool,
     instructions: str = "",
     cover_filename: str | None = None,
+    media_type: str = "book",
+    qa_bonus_minutes: int = 60,
 ):
+    mtype = "movie" if media_type == "movie" else "book"
     clean_title = (title or "").strip()
-    is_setup_pending = (not clean_title) or total_pages <= 0
+    if mtype == "movie":
+        is_setup_pending = not clean_title
+        eff_pages = 1
+        default_title = "Filme a escolher"
+    else:
+        is_setup_pending = (not clean_title) or total_pages <= 0
+        eff_pages = max(0, total_pages)
+        default_title = "Livro a escolher"
+
     status = "awaiting_setup" if is_setup_pending else "reading"
     questions = []
     if gen_ai and not is_setup_pending:
         ai_settings = dict(conn.execute("SELECT * FROM ai_settings WHERE id = 1").fetchone())
-        questions, _ = generate_book_questions_with_ai(ai_settings, clean_title)
+        questions, _ = generate_book_questions_with_ai(ai_settings, clean_title, media_type=mtype)
     now = utc_now_iso()
     cur = conn.execute(
         """
         INSERT INTO books (
-            child_id, title, total_pages, current_page,
-            minutes_per_session, completion_bonus_minutes,
+            child_id, media_type, title, total_pages, current_page,
+            minutes_per_session, completion_bonus_minutes, qa_bonus_minutes,
             verification_questions_json, status, cover_photo_filename, instructions,
             created_at, updated_at
         )
-        VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             child_id,
-            clean_title or "Livro a escolher",
-            max(0, total_pages),
+            mtype,
+            clean_title or default_title,
+            eff_pages,
             mins_session,
             bonus_mins,
+            max(0, int(qa_bonus_minutes)),
             json.dumps(questions, ensure_ascii=False),
             status,
             cover_filename,
@@ -2952,37 +3032,100 @@ def api_parent_create_book(payload: CreateBookRequest, _=Depends(require_parent)
                     payload.completion_bonus_minutes,
                     payload.generate_ai_questions,
                     instructions=payload.instructions,
+                    media_type=payload.media_type,
+                    qa_bonus_minutes=payload.qa_bonus_minutes,
                 )
             )
     return created[0] if len(created) == 1 else {"books": created}
+
+
+@app.put("/api/parent/study/books/{book_id}")
+def api_parent_update_book(book_id: int, payload: UpdateBookRequest, _=Depends(require_parent)):
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Livro/Filme não encontrado")
+        data = payload.model_dump(exclude_none=True)
+        regen = bool(data.pop("regenerate_ai_questions", False))
+        if "child_id" in data:
+            if not conn.execute("SELECT 1 FROM children WHERE id = ?", (data["child_id"],)).fetchone():
+                raise HTTPException(status_code=404, detail="Filho não encontrado")
+
+        new_mtype = data.get("media_type") or existing["media_type"] or "book"
+        new_title = (data.get("title") if "title" in data else existing["title"] or "").strip()
+        new_pages = data.get("total_pages") if "total_pages" in data else existing["total_pages"]
+        if new_mtype == "movie":
+            new_pages = 1
+            data["total_pages"] = 1
+            if not new_title:
+                new_title = "Filme a escolher"
+        else:
+            if not new_title:
+                new_title = "Livro a escolher"
+        if "title" in data:
+            data["title"] = new_title
+
+        # Atualiza status se estava awaiting_setup e agora tem título (+ páginas se livro)
+        is_placeholder = new_title in ("Livro a escolher", "Filme a escolher", "")
+        if existing["status"] == "awaiting_setup":
+            if new_mtype == "movie" and not is_placeholder:
+                data["status"] = "reading"
+            elif new_mtype == "book" and not is_placeholder and int(new_pages or 0) > 0:
+                data["status"] = "reading"
+
+        title_changed = ("title" in data and new_title != existing["title"] and not is_placeholder)
+        if (regen or title_changed) and not is_placeholder:
+            ai_settings = dict(conn.execute("SELECT * FROM ai_settings WHERE id = 1").fetchone())
+            qs, _ = generate_book_questions_with_ai(ai_settings, new_title, media_type=new_mtype)
+            data["verification_questions_json"] = json.dumps(qs, ensure_ascii=False)
+
+        fields, values = [], []
+        for k, v in data.items():
+            if isinstance(v, str) and k != "verification_questions_json":
+                v = v.strip()
+            fields.append(f"{k} = ?")
+            values.append(v)
+        fields.append("updated_at = ?")
+        values.append(utc_now_iso())
+        values.append(book_id)
+        conn.execute(f"UPDATE books SET {', '.join(fields)} WHERE id = ?", values)
+        names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM children").fetchall()}
+        updated = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+    return serialize_book(updated, names)
 
 
 @app.post("/api/child/study/books/{book_id}/setup")
 async def api_child_setup_book(
     book_id: int,
     title: str = Form(...),
-    total_pages: int = Form(...),
+    total_pages: int = Form(default=1),
     cover_photo: Optional[UploadFile] = File(default=None),
     child: dict = Depends(require_child),
 ):
-    """Ideia #2: o proprio filho escolhe o livro, informa titulo, total de paginas e tira foto da capa!"""
+    """Ideia #2: o próprio filho escolhe o livro ou filme, informa título (e páginas/foto da capa se livro)!"""
     clean_title = title.strip()
-    if len(clean_title) < 2:
-        raise HTTPException(status_code=400, detail="Digite o título do livro")
-    if total_pages < 5 or total_pages > 2000:
-        raise HTTPException(status_code=400, detail="Informe o número total de páginas (entre 5 e 2000)")
-
     with get_conn() as conn:
         book = conn.execute("SELECT * FROM books WHERE id = ? AND child_id = ?", (book_id, child["id"])).fetchone()
         if not book:
-            raise HTTPException(status_code=404, detail="Atividade de leitura não encontrada")
+            raise HTTPException(status_code=404, detail="Atividade de leitura/filme não encontrada")
         ai_settings = dict(conn.execute("SELECT * FROM ai_settings WHERE id = 1").fetchone())
+
+    mtype = book["media_type"] or "book"
+    is_movie = mtype == "movie"
+    if len(clean_title) < 2:
+        raise HTTPException(status_code=400, detail="Digite o título do filme" if is_movie else "Digite o título do livro")
+    if is_movie:
+        eff_pages = 1
+    else:
+        if total_pages < 5 or total_pages > 2000:
+            raise HTTPException(status_code=400, detail="Informe o número total de páginas (entre 5 e 2000)")
+        eff_pages = total_pages
 
     cover_file = None
     if cover_photo is not None:
         cover_file, _ = await save_uploaded_media(cover_photo, f"book_cover_c{child['id']}_b{book_id}", "photo")
 
-    questions, _ = generate_book_questions_with_ai(ai_settings, clean_title)
+    questions, _ = generate_book_questions_with_ai(ai_settings, clean_title, media_type=mtype)
     now = utc_now_iso()
     with get_conn() as conn:
         conn.execute(
@@ -2994,9 +3137,10 @@ async def api_child_setup_book(
                 updated_at = ?
             WHERE id = ?
             """,
-            (clean_title, total_pages, json.dumps(questions, ensure_ascii=False), cover_file, now, book_id),
+            (clean_title, eff_pages, json.dumps(questions, ensure_ascii=False), cover_file, now, book_id),
         )
-        log_event(conn, child["id"], "book_setup_completed", 0, f"Escolheu o livro '{clean_title}' ({total_pages} págs)")
+        desc = f"Escolheu o filme '{clean_title}'" if is_movie else f"Escolheu o livro '{clean_title}' ({eff_pages} págs)"
+        log_event(conn, child["id"], "book_setup_completed", 0, desc)
         names = {child["id"]: child["name"]}
         updated = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
     return serialize_book(updated, names)
@@ -3007,7 +3151,8 @@ def api_child_create_book(payload: CreateBookRequest, child: dict = Depends(requ
     with get_conn() as conn:
         return _create_book_record(
             conn, child["id"], payload.title, payload.total_pages,
-            payload.minutes_per_session, payload.completion_bonus_minutes, payload.generate_ai_questions
+            payload.minutes_per_session, payload.completion_bonus_minutes, payload.generate_ai_questions,
+            instructions=payload.instructions, media_type=payload.media_type,
         )
 
 
@@ -3016,7 +3161,7 @@ def api_parent_delete_book(book_id: int, _=Depends(require_parent)):
     with get_conn() as conn:
         res = conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
         if res.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Livro não encontrado")
+            raise HTTPException(status_code=404, detail="Livro/Filme não encontrado")
     return {"ok": True}
 
 
@@ -3027,7 +3172,7 @@ def api_child_list_books(child: dict = Depends(require_child)):
         books = conn.execute("SELECT * FROM books WHERE child_id = ? ORDER BY id DESC", (child["id"],)).fetchall()
         logs = conn.execute(
             """
-            SELECT bl.*, b.title AS book_title, b.total_pages AS book_total_pages
+            SELECT bl.*, b.title AS book_title, b.total_pages AS book_total_pages, b.media_type AS book_media_type
             FROM book_logs bl
             JOIN books b ON b.id = bl.book_id
             WHERE bl.child_id = ?
@@ -3045,10 +3190,14 @@ def api_child_list_books(child: dict = Depends(require_child)):
 async def api_child_log_book_reading(
     book_id: int,
     entry_type: str = Form(default="progress"),  # progress | final_summary
-    to_page: int = Form(...),
+    to_page: int = Form(default=1),
     summary_text: str = Form(default=""),
     qa_answers_json: str = Form(default="[]"),
+    qa_bonus_requested: bool = Form(default=False),
     audio: Optional[UploadFile] = File(default=None),
+    qa_audio_1: Optional[UploadFile] = File(default=None),
+    qa_audio_2: Optional[UploadFile] = File(default=None),
+    qa_audio_3: Optional[UploadFile] = File(default=None),
     child: dict = Depends(require_child),
 ):
     if entry_type not in ("progress", "final_summary"):
@@ -3056,17 +3205,42 @@ async def api_child_log_book_reading(
     with get_conn() as conn:
         book = conn.execute("SELECT * FROM books WHERE id = ? AND child_id = ?", (book_id, child["id"])).fetchone()
         if not book:
-            raise HTTPException(status_code=404, detail="Livro não encontrado")
+            raise HTTPException(status_code=404, detail="Livro/Filme não encontrado")
 
-    if entry_type == "final_summary" and not summary_text.strip() and audio is None:
-        raise HTTPException(status_code=400, detail="Explique o que leu escrevendo ou gravando um áudio curto!")
+    is_movie = (book["media_type"] or "book") == "movie"
+    if is_movie:
+        entry_type = "final_summary"
+
+    qa_uploads = [qa_audio_1, qa_audio_2, qa_audio_3]
+    has_qa_audio = any(u is not None for u in qa_uploads)
+
+    if entry_type == "final_summary" and not summary_text.strip() and audio is None and not has_qa_audio:
+        msg = "Explique o que assistiu no filme escrevendo ou gravando um áudio curto!" if is_movie else "Explique o que leu escrevendo ou gravando um áudio curto!"
+        raise HTTPException(status_code=400, detail=msg)
 
     audio_file = None
     if audio is not None:
         audio_file, _ = await save_uploaded_media(audio, f"book_c{child['id']}_b{book_id}", "audio")
 
-    clamped_to = max(book["current_page"], min(book["total_pages"], to_page))
-    req_mins = book["completion_bonus_minutes"] if entry_type == "final_summary" else book["minutes_per_session"]
+    qa_audio_files: list[str | None] = []
+    if has_qa_audio:
+        for idx, up in enumerate(qa_uploads, start=1):
+            if up is not None:
+                fn, _ = await save_uploaded_media(up, f"book_qa{idx}_c{child['id']}_b{book_id}", "audio")
+                qa_audio_files.append(fn)
+            else:
+                qa_audio_files.append(None)
+
+    qa_bonus_int = 1 if (entry_type == "final_summary" and (qa_bonus_requested or has_qa_audio)) else 0
+    extra_qa_mins = int(book["qa_bonus_minutes"] or 0) if qa_bonus_int else 0
+
+    if is_movie:
+        clamped_to = 1
+        req_mins = book["completion_bonus_minutes"] + extra_qa_mins
+    else:
+        clamped_to = max(book["current_page"], min(book["total_pages"], to_page))
+        base_mins = book["completion_bonus_minutes"] if entry_type == "final_summary" else book["minutes_per_session"]
+        req_mins = base_mins + extra_qa_mins
     now = utc_now_iso()
 
     with get_conn() as conn:
@@ -3075,25 +3249,31 @@ async def api_child_log_book_reading(
             INSERT INTO book_logs (
                 book_id, child_id, entry_type, from_page, to_page,
                 summary_text, audio_filename, qa_answers_json,
+                qa_bonus_requested, qa_audio_filenames_json,
                 status, requested_minutes, submitted_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
             """,
             (
                 book_id, child["id"], entry_type, book["current_page"], clamped_to,
                 summary_text.strip(), audio_file, qa_answers_json,
+                qa_bonus_int, json.dumps(qa_audio_files, ensure_ascii=False),
                 req_mins, now,
             ),
         )
-        desc = (
-            f"Finalizou livro '{book['title']}' e enviou explicação!"
-            if entry_type == "final_summary"
-            else f"Leu '{book['title']}' até a pág. {clamped_to}/{book['total_pages']}"
-        )
+        bonus_tag = f" (+3 perguntas em áudio: +{extra_qa_mins} min!)" if qa_bonus_int else ""
+        if is_movie:
+            desc = f"Assistiu ao filme '{book['title']}' e enviou resumo!{bonus_tag}"
+        elif entry_type == "final_summary":
+            desc = f"Finalizou livro '{book['title']}' e enviou explicação!{bonus_tag}"
+        else:
+            desc = f"Leu '{book['title']}' até a pág. {clamped_to}/{book['total_pages']}"
         log_event(conn, child["id"], "book_reading_submitted", 0, desc)
         created = conn.execute(
             """
-            SELECT bl.*, b.title AS book_title, b.total_pages AS book_total_pages, c.name AS child_name
+            SELECT bl.*, b.title AS book_title, b.total_pages AS book_total_pages,
+                   b.media_type AS book_media_type, b.qa_bonus_minutes AS book_qa_bonus_minutes,
+                   b.verification_questions_json AS book_questions_json, c.name AS child_name
             FROM book_logs bl
             JOIN books b ON b.id = bl.book_id
             JOIN children c ON c.id = bl.child_id
@@ -3122,14 +3302,16 @@ async def api_parent_review_book_log(
 
     with get_conn() as conn:
         bl = conn.execute(
-            "SELECT bl.*, b.title AS book_title, b.total_pages AS book_total_pages FROM book_logs bl JOIN books b ON b.id = bl.book_id WHERE bl.id = ?",
+            "SELECT bl.*, b.title AS book_title, b.total_pages AS book_total_pages, b.media_type AS book_media_type FROM book_logs bl JOIN books b ON b.id = bl.book_id WHERE bl.id = ?",
             (log_id,),
         ).fetchone()
         if not bl:
-            raise HTTPException(status_code=404, detail="Registro de leitura não encontrado")
+            raise HTTPException(status_code=404, detail="Registro de leitura/filme não encontrado")
         if bl["status"] != "pending":
             raise HTTPException(status_code=400, detail="Este registro já foi avaliado")
 
+        qa_files_to_delete = json.loads(bl["qa_audio_filenames_json"] or "[]") if "qa_audio_filenames_json" in bl.keys() else []
+        is_movie = (bl["book_media_type"] or "book") == "movie"
         if action == "approve":
             mins = awarded_minutes if awarded_minutes is not None else bl["requested_minutes"]
             conn.execute(
@@ -3137,37 +3319,46 @@ async def api_parent_review_book_log(
                 UPDATE book_logs
                 SET status = 'approved', awarded_minutes = ?, parent_feedback = ?,
                     parent_audio_filename = COALESCE(?, parent_audio_filename),
-                    audio_filename = NULL, reviewed_at = ?
+                    audio_filename = NULL, qa_audio_filenames_json = '[]', reviewed_at = ?
                 WHERE id = ?
                 """,
                 (mins, feedback.strip(), parent_audio, now, log_id),
             )
-            new_status = "completed" if (bl["entry_type"] == "final_summary" or bl["to_page"] >= bl["book_total_pages"]) else "reading"
+            new_status = "completed" if (is_movie or bl["entry_type"] == "final_summary" or bl["to_page"] >= bl["book_total_pages"]) else "reading"
             conn.execute(
                 "UPDATE books SET current_page = MAX(current_page, ?), status = ?, updated_at = ? WHERE id = ?",
                 (bl["to_page"], new_status, now, bl["book_id"]),
             )
             conn.execute("UPDATE children SET remaining_seconds = remaining_seconds + ? WHERE id = ?", (mins * 60, bl["child_id"]))
-            label = "Bônus livro concluído" if bl["entry_type"] == "final_summary" else f"Leitura até pág. {bl['to_page']}"
+            if is_movie:
+                label = "Filme concluído"
+            else:
+                label = "Bônus livro concluído" if bl["entry_type"] == "final_summary" else f"Leitura até pág. {bl['to_page']}"
             log_event(conn, bl["child_id"], "book_reading_approved", mins * 60, f"{label} ({bl['book_title']}) +{mins} min")
         else:
+            default_rej = "Conte um pouco mais detalhes sobre o que você assistiu no filme!" if is_movie else "Conte um pouco mais detalhes sobre o que você leu!"
             conn.execute(
                 """
                 UPDATE book_logs
                 SET status = 'rejected', awarded_minutes = 0, parent_feedback = ?,
                     parent_audio_filename = COALESCE(?, parent_audio_filename),
-                    audio_filename = NULL, reviewed_at = ?
+                    audio_filename = NULL, qa_audio_filenames_json = '[]', reviewed_at = ?
                 WHERE id = ?
                 """,
-                (feedback.strip() or "Conte um pouco mais detalhes sobre o que você leu!", parent_audio, now, log_id),
+                (feedback.strip() or default_rej, parent_audio, now, log_id),
             )
-            log_event(conn, bl["child_id"], "book_reading_rejected", 0, f"Leitura recusada: {bl['book_title']}")
+            kind_lbl = "Filme recusado" if is_movie else "Leitura recusada"
+            log_event(conn, bl["child_id"], "book_reading_rejected", 0, f"{kind_lbl}: {bl['book_title']}")
 
-        # Apaga automaticamente o áudio gravado pelo filho após avaliação (economia de memória)
+        # Apaga automaticamente todos os áudios gravados pelo filho após avaliação (economia de memória)
         delete_upload_safe(bl["audio_filename"])
+        for qfn in qa_files_to_delete:
+            delete_upload_safe(qfn)
         updated = conn.execute(
             """
-            SELECT bl.*, b.title AS book_title, b.total_pages AS book_total_pages, c.name AS child_name
+            SELECT bl.*, b.title AS book_title, b.total_pages AS book_total_pages,
+                   b.media_type AS book_media_type, b.qa_bonus_minutes AS book_qa_bonus_minutes,
+                   b.verification_questions_json AS book_questions_json, c.name AS child_name
             FROM book_logs bl
             JOIN books b ON b.id = bl.book_id
             JOIN children c ON c.id = bl.child_id

@@ -35,6 +35,35 @@ def probe_video_duration(video_path: Path) -> float:
     return round(h * 3600 + mn * 60 + sec, 2)
 
 
+def is_android_playable_mp4(video_path: Path) -> bool:
+    """
+    Valida se o MP4 gerado realmente abre no Android MediaPlayer/VideoView:
+    - Sem erro 'moov atom not found' / 'Invalid data'
+    - Duracao > 0.4s
+    - Video em H.264 (avc1/h264) e pixel format compativel (yuv420p)
+    """
+    if not video_path.exists() or video_path.stat().st_size < 4096:
+        return False
+    ffmpeg = get_ffmpeg_exe()
+    proc = subprocess.run(
+        [ffmpeg, "-i", str(video_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=20,
+    )
+    err = (proc.stderr or "")
+    low = err.lower()
+    if "moov atom not found" in low or "invalid data found" in low or "error opening input" in low:
+        return False
+    if "video: h264" not in low:
+        return False
+    if "yuv420p" not in low:
+        return False
+    dur = probe_video_duration(video_path)
+    return dur >= 0.5
+
+
 def download_video_from_link(url: str) -> dict:
     """
     Baixa vídeo de qualquer link suportado pelo yt-dlp (YouTube, Instagram, TikTok, etc.)
@@ -76,20 +105,22 @@ def download_video_from_link(url: str) -> dict:
             raise RuntimeError("Não foi possível baixar o vídeo deste link.")
         downloaded_path = matches[0]
 
-    # Garante MP4 compatível com Android/Web se veio em outro container
-    if downloaded_path.suffix.lower() != ".mp4":
+    # Garante MP4 H.264/AAC compativel com Android/Web se veio em outro container ou codec (ex: AV1/VP9/Instagram fragmentado)
+    if downloaded_path.suffix.lower() != ".mp4" or not is_android_playable_mp4(downloaded_path):
         fixed_path = TRAINING_TEMP_DIR / f"{temp_id}_fixed.mp4"
         subprocess.run(
             [
                 ffmpeg_path, "-y", "-i", str(downloaded_path),
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                "-vf", "scale='min(480,iw)':-2",
+                "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
+                "-preset", "ultrafast", "-crf", "27",
                 "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
                 str(fixed_path),
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=True,
-            timeout=120,
+            timeout=180,
         )
         downloaded_path.unlink(missing_ok=True)
         downloaded_path = fixed_path
@@ -123,15 +154,16 @@ def trim_video_to_library(
     out_path = TRAINING_LIBRARY_DIR / out_name
 
     # 1) Modo TURBO (-c copy, sem recodificar): corta em ~0,5 segundo usando quase zero CPU!
+    #    IMPORTANTE: valida com is_android_playable_mp4() para garantir moov atom valido e codec H.264!
     fast_cmd = [ffmpeg, "-y", "-ss", f"{start:.2f}", "-i", str(source_path)]
     if end_sec is not None and float(end_sec) > start:
         fast_cmd.extend(["-t", f"{float(end_sec) - start:.2f}"])
     fast_cmd.extend(["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(out_path)])
 
     proc = subprocess.run(fast_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
-    ok_fast = proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 2048
+    ok_fast = proc.returncode == 0 and is_android_playable_mp4(out_path)
 
-    # 2) Fallback rapido (ultrafast 480p) apenas se o container original nao aceitar stream copy
+    # 2) Fallback rapido garantido (H.264 main yuv420p 480p ultrafast) se stream copy gerar arquivo invalido/incompativel
     if not ok_fast:
         out_path.unlink(missing_ok=True)
         slow_cmd = [ffmpeg, "-y", "-ss", f"{start:.2f}", "-i", str(source_path)]
@@ -140,17 +172,19 @@ def trim_video_to_library(
         slow_cmd.extend([
             "-vf", "scale='min(480,iw)':-2",
             "-c:v", "libx264",
+            "-profile:v", "main",
+            "-pix_fmt", "yuv420p",
             "-preset", "ultrafast",
-            "-crf", "28",
+            "-crf", "27",
             "-c:a", "aac",
             "-b:a", "96k",
             "-movflags", "+faststart",
             str(out_path),
         ])
         proc = subprocess.run(slow_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
-        if proc.returncode != 0 or not out_path.exists():
+        if proc.returncode != 0 or not is_android_playable_mp4(out_path):
             err_msg = (proc.stderr or b"").decode("utf-8", errors="ignore")[-400:]
-            raise RuntimeError(f"Falha ao cortar vídeo: {err_msg}")
+            raise RuntimeError(f"Falha ao cortar vídeo em formato compatível: {err_msg}")
 
     if delete_source:
         source_path.unlink(missing_ok=True)

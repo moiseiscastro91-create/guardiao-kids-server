@@ -453,6 +453,16 @@ def init_db():
             conn.execute("ALTER TABLE books ADD COLUMN cover_photo_filename TEXT DEFAULT NULL")
         if "instructions" not in b_cols:
             conn.execute("ALTER TABLE books ADD COLUMN instructions TEXT NOT NULL DEFAULT ''")
+        if "media_type" not in b_cols:
+            conn.execute("ALTER TABLE books ADD COLUMN media_type TEXT NOT NULL DEFAULT 'book'")
+        if "qa_bonus_minutes" not in b_cols:
+            conn.execute("ALTER TABLE books ADD COLUMN qa_bonus_minutes INTEGER NOT NULL DEFAULT 60")
+
+        bl_cols = [r["name"] for r in conn.execute("PRAGMA table_info(book_logs)").fetchall()]
+        if "qa_bonus_requested" not in bl_cols:
+            conn.execute("ALTER TABLE book_logs ADD COLUMN qa_bonus_requested INTEGER NOT NULL DEFAULT 0")
+        if "qa_audio_filenames_json" not in bl_cols:
+            conn.execute("ALTER TABLE book_logs ADD COLUMN qa_audio_filenames_json TEXT NOT NULL DEFAULT '[]'")
 
         # Migração segura de tasks (permite child_id NULL para Tarefa da Casa / Dupla)
         task_cols = [r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()]
