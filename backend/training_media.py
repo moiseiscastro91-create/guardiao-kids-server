@@ -64,6 +64,13 @@ def is_android_playable_mp4(video_path: Path) -> bool:
     return dur >= 0.5
 
 
+def _extract_first_url(raw: str) -> str:
+    import re
+    txt = (raw or "").strip()
+    m = re.search(r"https?://[^\s<>\"']+", txt)
+    return m.group(0).rstrip(".,);]") if m else txt
+
+
 def download_video_from_link(url: str) -> dict:
     """
     Baixa vídeo de qualquer link suportado pelo yt-dlp (YouTube, Instagram, TikTok, etc.)
@@ -71,16 +78,17 @@ def download_video_from_link(url: str) -> dict:
     """
     import yt_dlp
 
-    clean_url = (url or "").strip()
+    clean_url = _extract_first_url(url)
     if not clean_url.startswith(("http://", "https://")):
         raise ValueError("Informe um link válido começando com http:// ou https://")
 
     temp_id = f"raw_{secrets.token_hex(8)}"
     out_tmpl = str(TRAINING_TEMP_DIR / f"{temp_id}.%(ext)s")
     ffmpeg_path = get_ffmpeg_exe()
+    low_url = clean_url.lower()
+    is_youtube = ("youtube.com" in low_url) or ("youtu.be" in low_url)
 
-    ydl_opts = {
-        "format": "best[height<=480][ext=mp4]/best[height<=720][ext=mp4]/bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best",
+    base_opts = {
         "merge_output_format": "mp4",
         "outtmpl": out_tmpl,
         "noplaylist": True,
@@ -89,46 +97,115 @@ def download_video_from_link(url: str) -> dict:
         "ffmpeg_location": ffmpeg_path,
         "max_filesize": 120 * 1024 * 1024,  # 120 MB máx no download bruto
         "socket_timeout": 25,
+        "retries": 2,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            )
+        },
     }
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(clean_url, download=True)
-        downloaded_path = Path(ydl.prepare_filename(info))
-        if downloaded_path.suffix.lower() != ".mp4":
-            mp4_candidate = downloaded_path.with_suffix(".mp4")
-            if mp4_candidate.exists():
-                downloaded_path = mp4_candidate
+    if is_youtube:
+        attempts = [
+            {
+                "format": "best[height<=720][ext=mp4][vcodec^=avc1]/best[height<=720][ext=mp4]/bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=720]/best",
+                "extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded"]}},
+            },
+            {
+                "format": "best[height<=720][ext=mp4]/bestvideo[height<=720]+bestaudio/best",
+                "extractor_args": {"youtube": {"player_client": ["ios", "android", "web"]}},
+            },
+            {
+                "format": "best[ext=mp4]/best",
+            },
+        ]
+    else:
+        attempts = [
+            {
+                "format": "best[height<=720][ext=mp4][vcodec^=avc1]/best[ext=mp4][vcodec^=avc1]/best[height<=720][ext=mp4]/best[ext=mp4]/bestvideo[height<=720]+bestaudio/best",
+            },
+            {
+                "format": "best",
+            },
+        ]
 
-    if not downloaded_path.exists():
-        matches = list(TRAINING_TEMP_DIR.glob(f"{temp_id}.*"))
-        if not matches:
-            raise RuntimeError("Não foi possível baixar o vídeo deste link.")
-        downloaded_path = matches[0]
+    info = None
+    downloaded_path = None
+    last_err: Exception | None = None
 
-    # Garante MP4 H.264/AAC compativel com Android/Web se veio em outro container ou codec (ex: AV1/VP9/Instagram fragmentado)
+    for extra in attempts:
+        # Limpa sobras de tentativa anterior antes de tentar novamente
+        for leftover in TRAINING_TEMP_DIR.glob(f"{temp_id}.*"):
+            leftover.unlink(missing_ok=True)
+        ydl_opts = dict(base_opts)
+        ydl_opts.update(extra)
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(clean_url, download=True)
+                cand = Path(ydl.prepare_filename(info))
+                if cand.suffix.lower() != ".mp4" and cand.with_suffix(".mp4").exists():
+                    cand = cand.with_suffix(".mp4")
+                if cand.exists():
+                    downloaded_path = cand
+                else:
+                    matches = [p for p in TRAINING_TEMP_DIR.glob(f"{temp_id}.*") if not p.name.endswith(".part")]
+                    if matches:
+                        downloaded_path = matches[0]
+            if downloaded_path is not None and downloaded_path.exists():
+                break
+        except Exception as exc:
+            last_err = exc
+
+    if downloaded_path is None or not downloaded_path.exists():
+        detail = str(last_err or "Não foi possível baixar o vídeo deste link.")
+        if "login" in detail.lower() or "private" in detail.lower() or "cookies" in detail.lower():
+            raise RuntimeError("Este vídeo exige login ou é privado (tente um vídeo público do YouTube ou Instagram).")
+        raise RuntimeError(detail[:300])
+
+    # Garante MP4 compatível com Android sem travar o servidor:
+    # 1) Se já é H.264 yuv420p válido -> 0 segundos!
+    # 2) Senão tenta remux rápido (-c copy -movflags +faststart) em ~0,3s!
+    # 3) Só recodifica no fetch se for vídeo curto (<= 180s); vídeos longos são recodificados só no trecho cortado!
     if downloaded_path.suffix.lower() != ".mp4" or not is_android_playable_mp4(downloaded_path):
-        fixed_path = TRAINING_TEMP_DIR / f"{temp_id}_fixed.mp4"
-        subprocess.run(
-            [
-                ffmpeg_path, "-y", "-i", str(downloaded_path),
-                "-vf", "scale='min(480,iw)':-2",
-                "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
-                "-preset", "ultrafast", "-crf", "27",
-                "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
-                str(fixed_path),
-            ],
+        remux_path = TRAINING_TEMP_DIR / f"{temp_id}_remux.mp4"
+        remux_proc = subprocess.run(
+            [ffmpeg_path, "-y", "-i", str(downloaded_path), "-c", "copy", "-movflags", "+faststart", str(remux_path)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            check=True,
-            timeout=180,
+            timeout=45,
         )
-        downloaded_path.unlink(missing_ok=True)
-        downloaded_path = fixed_path
+        if remux_proc.returncode == 0 and is_android_playable_mp4(remux_path):
+            downloaded_path.unlink(missing_ok=True)
+            downloaded_path = remux_path
+        else:
+            remux_path.unlink(missing_ok=True)
+            raw_dur = float((info or {}).get("duration") or 0) or probe_video_duration(downloaded_path)
+            if raw_dur <= 180.0:
+                fixed_path = TRAINING_TEMP_DIR / f"{temp_id}_fixed.mp4"
+                fix_proc = subprocess.run(
+                    [
+                        ffmpeg_path, "-y", "-i", str(downloaded_path),
+                        "-vf", "scale='min(480,iw)':-2",
+                        "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
+                        "-preset", "ultrafast", "-crf", "27",
+                        "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
+                        str(fixed_path),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=180,
+                )
+                if fix_proc.returncode == 0 and is_android_playable_mp4(fixed_path):
+                    downloaded_path.unlink(missing_ok=True)
+                    downloaded_path = fixed_path
+                else:
+                    fixed_path.unlink(missing_ok=True)
 
-    duration = float(info.get("duration") or 0) or probe_video_duration(downloaded_path)
+    duration = float((info or {}).get("duration") or 0) or probe_video_duration(downloaded_path)
     return {
         "temp_filename": downloaded_path.name,
-        "title": str(info.get("title") or "Treino de Futebol").strip()[:120],
+        "title": str((info or {}).get("title") or "Treino de Futebol").strip()[:120],
         "duration_seconds": round(duration, 2),
         "source_url": clean_url,
     }
