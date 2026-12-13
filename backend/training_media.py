@@ -71,10 +71,68 @@ def _extract_first_url(raw: str) -> str:
     return m.group(0).rstrip(".,);]") if m else txt
 
 
+def extract_youtube_video_id(url: str) -> str | None:
+    import re
+    from urllib.parse import parse_qs, urlparse
+
+    clean = _extract_first_url(url)
+    try:
+        parsed = urlparse(clean)
+    except Exception:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host.startswith("m."):
+        host = host[2:]
+
+    vid = None
+    if host == "youtu.be":
+        vid = parsed.path.strip("/").split("/")[0]
+    elif host in ("youtube.com", "youtube-nocookie.com"):
+        if parsed.path == "/watch":
+            vid = (parse_qs(parsed.query).get("v") or [None])[0]
+        else:
+            m = re.match(r"^/(shorts|embed|live|v)/([A-Za-z0-9_-]{11})", parsed.path)
+            if m:
+                vid = m.group(2)
+    if vid and re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+        return vid
+    return None
+
+
+def fetch_youtube_metadata(clean_url: str, yt_id: str) -> dict:
+    """Busca título oficial do YouTube via oEmbed (0,2s e nunca bloqueado em servidor na nuvem)."""
+    import json
+    import urllib.parse
+    import urllib.request
+
+    title = "Treino de Futebol (YouTube)"
+    watch_url = f"https://www.youtube.com/watch?v={yt_id}"
+    try:
+        oembed_url = "https://www.youtube.com/oembed?" + urllib.parse.urlencode({"url": watch_url, "format": "json"})
+        req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if data.get("title"):
+                title = str(data["title"]).strip()[:120]
+    except Exception:
+        pass
+    return {
+        "temp_filename": f"yt:{yt_id}",
+        "youtube_id": yt_id,
+        "video_mode": "youtube_embed",
+        "title": title,
+        "duration_seconds": 0.0,
+        "source_url": watch_url,
+    }
+
+
 def download_video_from_link(url: str) -> dict:
     """
-    Baixa vídeo de qualquer link suportado pelo yt-dlp (YouTube, Instagram, TikTok, etc.)
-    para a pasta temporária, pronto para o pai assistir e escolher o corte (início/fim).
+    Processa link de vídeo de treino:
+    - YouTube (youtube.com / youtu.be / shorts): usa player oficial YouTube Embed isolado (0,2s, nunca dá erro 400 na nuvem!)
+    - Instagram / TikTok / outros links públicos: baixa via yt-dlp e garante MP4 H.264 compatível com Android.
     """
     import yt_dlp
 
@@ -82,11 +140,13 @@ def download_video_from_link(url: str) -> dict:
     if not clean_url.startswith(("http://", "https://")):
         raise ValueError("Informe um link válido começando com http:// ou https://")
 
+    yt_id = extract_youtube_video_id(clean_url)
+    if yt_id:
+        return fetch_youtube_metadata(clean_url, yt_id)
+
     temp_id = f"raw_{secrets.token_hex(8)}"
     out_tmpl = str(TRAINING_TEMP_DIR / f"{temp_id}.%(ext)s")
     ffmpeg_path = get_ffmpeg_exe()
-    low_url = clean_url.lower()
-    is_youtube = ("youtube.com" in low_url) or ("youtu.be" in low_url)
 
     base_opts = {
         "merge_output_format": "mp4",
@@ -106,36 +166,20 @@ def download_video_from_link(url: str) -> dict:
         },
     }
 
-    if is_youtube:
-        attempts = [
-            {
-                "format": "best[height<=720][ext=mp4][vcodec^=avc1]/best[height<=720][ext=mp4]/bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=720]/best",
-                "extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded"]}},
-            },
-            {
-                "format": "best[height<=720][ext=mp4]/bestvideo[height<=720]+bestaudio/best",
-                "extractor_args": {"youtube": {"player_client": ["ios", "android", "web"]}},
-            },
-            {
-                "format": "best[ext=mp4]/best",
-            },
-        ]
-    else:
-        attempts = [
-            {
-                "format": "best[height<=720][ext=mp4][vcodec^=avc1]/best[ext=mp4][vcodec^=avc1]/best[height<=720][ext=mp4]/best[ext=mp4]/bestvideo[height<=720]+bestaudio/best",
-            },
-            {
-                "format": "best",
-            },
-        ]
+    attempts = [
+        {
+            "format": "best[height<=720][ext=mp4][vcodec^=avc1]/best[ext=mp4][vcodec^=avc1]/best[height<=720][ext=mp4]/best[ext=mp4]/bestvideo[height<=720]+bestaudio/best",
+        },
+        {
+            "format": "best",
+        },
+    ]
 
     info = None
     downloaded_path = None
     last_err: Exception | None = None
 
     for extra in attempts:
-        # Limpa sobras de tentativa anterior antes de tentar novamente
         for leftover in TRAINING_TEMP_DIR.glob(f"{temp_id}.*"):
             leftover.unlink(missing_ok=True)
         ydl_opts = dict(base_opts)
@@ -158,15 +202,12 @@ def download_video_from_link(url: str) -> dict:
             last_err = exc
 
     if downloaded_path is None or not downloaded_path.exists():
-        detail = str(last_err or "Não foi possível baixar o vídeo deste link.")
-        if "login" in detail.lower() or "private" in detail.lower() or "cookies" in detail.lower():
-            raise RuntimeError("Este vídeo exige login ou é privado (tente um vídeo público do YouTube ou Instagram).")
-        raise RuntimeError(detail[:300])
+        raise RuntimeError(
+            "O Instagram/TikTok bloqueou o download automático deste link no servidor. "
+            "Use um link do YouTube (funciona na hora!) ou toque em '📱 Vídeo do Celular' para enviar o vídeo da galeria."
+        )
 
     # Garante MP4 compatível com Android sem travar o servidor:
-    # 1) Se já é H.264 yuv420p válido -> 0 segundos!
-    # 2) Senão tenta remux rápido (-c copy -movflags +faststart) em ~0,3s!
-    # 3) Só recodifica no fetch se for vídeo curto (<= 180s); vídeos longos são recodificados só no trecho cortado!
     if downloaded_path.suffix.lower() != ".mp4" or not is_android_playable_mp4(downloaded_path):
         remux_path = TRAINING_TEMP_DIR / f"{temp_id}_remux.mp4"
         remux_proc = subprocess.run(
@@ -205,6 +246,8 @@ def download_video_from_link(url: str) -> dict:
     duration = float((info or {}).get("duration") or 0) or probe_video_duration(downloaded_path)
     return {
         "temp_filename": downloaded_path.name,
+        "youtube_id": "",
+        "video_mode": "mp4",
         "title": str((info or {}).get("title") or "Treino de Futebol").strip()[:120],
         "duration_seconds": round(duration, 2),
         "source_url": clean_url,

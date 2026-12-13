@@ -10,7 +10,7 @@ from typing import Dict, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -51,6 +51,8 @@ from manager_ai import (
 )
 from training_media import (
     download_video_from_link,
+    get_ffmpeg_exe,
+    is_android_playable_mp4,
     probe_video_duration,
     trim_video_to_library,
 )
@@ -646,7 +648,18 @@ def serialize_book_log(row) -> dict:
 
 def serialize_library_item(row) -> dict:
     d = dict(row)
-    d["video_url"] = f"/api/training/library/{d['video_filename']}" if d.get("video_filename") else None
+    fn = d.get("video_filename") or ""
+    if fn.startswith("yt:"):
+        yt_id = fn[3:]
+        st = int(float(d.get("trim_start_sec") or 0))
+        en = int(float(d.get("trim_end_sec") or 0)) if d.get("trim_end_sec") is not None else 0
+        d["video_mode"] = "youtube_embed"
+        d["youtube_id"] = yt_id
+        d["video_url"] = f"/api/training/yt-player/{yt_id}?start={st}&end={en}&loop=1&locked=0"
+    else:
+        d["video_mode"] = "mp4"
+        d["youtube_id"] = ""
+        d["video_url"] = f"/api/training/library/{fn}" if fn else None
     return d
 
 
@@ -654,7 +667,20 @@ def serialize_training(row, child_names: dict[int, str] | None = None) -> dict:
     d = dict(row)
     d["allow_slowmo_loop"] = bool(d.get("allow_slowmo_loop", 1))
     d["is_active"] = bool(d.get("is_active", 1))
-    d["model_video_url"] = f"/api/training/library/{d['lib_video_filename']}" if d.get("lib_video_filename") else None
+    fn = d.get("lib_video_filename") or ""
+    if fn.startswith("yt:"):
+        yt_id = fn[3:]
+        st = int(float(d.get("lib_trim_start_sec") or 0))
+        en = int(float(d.get("lib_trim_end_sec") or 0)) if d.get("lib_trim_end_sec") is not None else 0
+        d["video_mode"] = "youtube_embed"
+        d["youtube_id"] = yt_id
+        d["trim_start_sec"] = st
+        d["trim_end_sec"] = en
+        d["model_video_url"] = f"/api/training/yt-player/{yt_id}?start={st}&end={en}&loop=1&locked=1"
+    else:
+        d["video_mode"] = "mp4"
+        d["youtube_id"] = ""
+        d["model_video_url"] = f"/api/training/library/{fn}" if fn else None
     names = child_names or {}
     d["owner_child_name"] = names.get(d["child_id"]) if d.get("child_id") else None
     return d
@@ -802,7 +828,8 @@ def parent_dashboard(_=Depends(require_parent)):
         library_rows = conn.execute("SELECT * FROM training_library ORDER BY id DESC").fetchall()
         training_rows = conn.execute(
             """
-            SELECT tr.*, l.video_filename AS lib_video_filename, l.duration_seconds AS lib_duration_seconds
+            SELECT tr.*, l.video_filename AS lib_video_filename, l.duration_seconds AS lib_duration_seconds,
+                   l.trim_start_sec AS lib_trim_start_sec, l.trim_end_sec AS lib_trim_end_sec
             FROM trainings tr
             JOIN training_library l ON l.id = tr.library_id
             WHERE tr.is_active = 1
@@ -3377,28 +3404,85 @@ def parent_fetch_training_link(payload: FetchTrainingLinkRequest, _=Depends(requ
         info = download_video_from_link(payload.url)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Não foi possível baixar o vídeo deste link: {exc}")
-    info["preview_url"] = f"/api/training/temp/{info['temp_filename']}"
+    if info.get("video_mode") == "youtube_embed" and info.get("youtube_id"):
+        info["preview_url"] = f"/api/training/yt-player/{info['youtube_id']}?start=0&end=0&loop=0&locked=0"
+    else:
+        info["preview_url"] = f"/api/training/temp/{info['temp_filename']}"
     return info
+
+
+@app.post("/api/parent/training/upload-temp")
+async def parent_upload_training_temp(
+    video: UploadFile = File(...),
+    title: str = Form(default="Treino de Futebol"),
+    _=Depends(require_parent),
+):
+    """Permite ao pai enviar um vídeo direto da galeria do celular para cortar no cortador visual."""
+    raw = await video.read()
+    if len(raw) < 1024:
+        raise HTTPException(status_code=400, detail="Arquivo de vídeo inválido ou vazio")
+    if len(raw) > 85 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Vídeo muito grande (máx 85 MB)")
+    ext = Path(video.filename or "").suffix.lower()
+    if ext not in (".mp4", ".mov", ".webm", ".3gp", ".mkv"):
+        ext = ".mp4"
+    temp_id = f"up_{secrets.token_hex(8)}"
+    dest = TRAINING_TEMP_DIR / f"{temp_id}{ext}"
+    dest.write_bytes(raw)
+
+    # Remux rápido para faststart se não for MP4 válido
+    if ext != ".mp4" or not is_android_playable_mp4(dest):
+        import subprocess
+        ffmpeg = get_ffmpeg_exe()
+        remux = TRAINING_TEMP_DIR / f"{temp_id}_fast.mp4"
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-i", str(dest), "-c", "copy", "-movflags", "+faststart", str(remux)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45,
+        )
+        if proc.returncode == 0 and is_android_playable_mp4(remux):
+            dest.unlink(missing_ok=True)
+            dest = remux
+        else:
+            remux.unlink(missing_ok=True)
+
+    dur = probe_video_duration(dest)
+    return {
+        "temp_filename": dest.name,
+        "youtube_id": "",
+        "video_mode": "mp4",
+        "preview_url": f"/api/training/temp/{dest.name}",
+        "title": (title or "Treino de Futebol").strip()[:120],
+        "duration_seconds": round(dur, 2),
+        "source_url": "galeria_celular",
+    }
 
 
 @app.post("/api/parent/training/library/save-trimmed")
 def parent_save_trimmed_library(payload: SaveTrimmedLibraryRequest, _=Depends(require_parent)):
-    safe_temp = Path(payload.temp_filename).name
-    source_path = TRAINING_TEMP_DIR / safe_temp
-    if not source_path.exists():
-        raise HTTPException(status_code=404, detail="Vídeo temporário não encontrado. Baixe o link novamente.")
-    if payload.end_sec is not None and payload.end_sec <= payload.start_sec:
+    if payload.end_sec is not None and payload.end_sec > 0 and payload.end_sec <= payload.start_sec:
         raise HTTPException(status_code=400, detail="O tempo final do corte deve ser maior que o inicial.")
 
-    try:
-        lib_filename, final_duration = trim_video_to_library(
-            source_path=source_path,
-            start_sec=payload.start_sec,
-            end_sec=payload.end_sec,
-            delete_source=True,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Erro ao cortar o vídeo: {exc}")
+    if payload.temp_filename.startswith("yt:"):
+        import re
+        yt_id = payload.temp_filename[3:].strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", yt_id):
+            raise HTTPException(status_code=400, detail="ID de vídeo do YouTube inválido.")
+        lib_filename = f"yt:{yt_id}"
+        final_duration = round(max(1.0, (payload.end_sec - payload.start_sec) if (payload.end_sec and payload.end_sec > payload.start_sec) else 60.0), 2)
+    else:
+        safe_temp = Path(payload.temp_filename).name
+        source_path = TRAINING_TEMP_DIR / safe_temp
+        if not source_path.exists():
+            raise HTTPException(status_code=404, detail="Vídeo temporário não encontrado. Envie ou cole o link novamente.")
+        try:
+            lib_filename, final_duration = trim_video_to_library(
+                source_path=source_path,
+                start_sec=payload.start_sec,
+                end_sec=payload.end_sec,
+                delete_source=True,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Erro ao cortar o vídeo: {exc}")
 
     now = utc_now_iso()
     with get_conn() as conn:
@@ -3498,7 +3582,8 @@ def parent_assign_training(payload: CreateTrainingRequest, _=Depends(require_par
         names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM children").fetchall()}
         created = conn.execute(
             """
-            SELECT tr.*, l.video_filename AS lib_video_filename, l.duration_seconds AS lib_duration_seconds
+            SELECT tr.*, l.video_filename AS lib_video_filename, l.duration_seconds AS lib_duration_seconds,
+                   l.trim_start_sec AS lib_trim_start_sec, l.trim_end_sec AS lib_trim_end_sec
             FROM trainings tr
             JOIN training_library l ON l.id = tr.library_id
             WHERE tr.id = ?
@@ -3530,7 +3615,8 @@ def parent_update_training(training_id: int, payload: UpdateTrainingRequest, _=D
         names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM children").fetchall()}
         updated = conn.execute(
             """
-            SELECT tr.*, l.video_filename AS lib_video_filename, l.duration_seconds AS lib_duration_seconds
+            SELECT tr.*, l.video_filename AS lib_video_filename, l.duration_seconds AS lib_duration_seconds,
+                   l.trim_start_sec AS lib_trim_start_sec, l.trim_end_sec AS lib_trim_end_sec
             FROM trainings tr
             JOIN training_library l ON l.id = tr.library_id
             WHERE tr.id = ?
@@ -3555,7 +3641,8 @@ def child_list_trainings(child: dict = Depends(require_child)):
         names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM children").fetchall()}
         rows = conn.execute(
             """
-            SELECT tr.*, l.video_filename AS lib_video_filename, l.duration_seconds AS lib_duration_seconds
+            SELECT tr.*, l.video_filename AS lib_video_filename, l.duration_seconds AS lib_duration_seconds,
+                   l.trim_start_sec AS lib_trim_start_sec, l.trim_end_sec AS lib_trim_end_sec
             FROM trainings tr
             JOIN training_library l ON l.id = tr.library_id
             WHERE tr.is_active = 1
@@ -3808,6 +3895,139 @@ def download_release_apk(filename: str):
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="APK não encontrado")
     return FileResponse(target, media_type="application/vnd.android.package-archive")
+
+
+@app.get("/api/training/yt-player/{video_id}")
+def get_youtube_training_player(
+    video_id: str,
+    start: int = 0,
+    end: int = 0,
+    loop: int = 1,
+    locked: int = 0,
+):
+    """Player oficial YouTube IFrame isolado para o cortador do Pai e treino do Filho (0,2s, 0.5x + loop do trecho!)."""
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        raise HTTPException(status_code=400, detail="ID de vídeo inválido")
+    st = max(0, int(start))
+    en = max(0, int(end))
+    lp = 1 if loop else 0
+    lk = 1 if locked else 0
+    html = f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{ width: 100%; height: 100%; background: #000; overflow: hidden; font-family: sans-serif; }}
+  #wrap {{ position: relative; width: 100%; height: 100%; }}
+  #player {{ width: 100%; height: 100%; }}
+  .shield-top {{ position: absolute; top: 0; left: 0; right: 0; height: 56px; z-index: 20; background: transparent; }}
+  .shield-br {{ position: absolute; bottom: 0; right: 0; width: 120px; height: 48px; z-index: 20; background: transparent; }}
+  #err {{ display:none; position:absolute; inset:0; background:#0B1120; color:#FCA5A5; padding:20px; text-align:center; align-items:center; justify-content:center; z-index:30; font-size:14px; }}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="player"></div>
+  {"<div class='shield-top'></div><div class='shield-br'></div>" if lk else ""}
+  <div id="err"></div>
+</div>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+  var ytPlayer = null;
+  var clipStart = {st};
+  var clipEnd = {en};
+  var clipLoop = {lp} === 1;
+  var lastRate = 1.0;
+
+  function onYouTubeIframeAPIReady() {{
+    ytPlayer = new YT.Player('player', {{
+      width: '100%',
+      height: '100%',
+      videoId: '{video_id}',
+      playerVars: {{
+        autoplay: 1,
+        controls: 1,
+        rel: 0,
+        modestbranding: 1,
+        playsinline: 1,
+        fs: 0,
+        iv_load_policy: 3,
+        start: clipStart,
+        origin: window.location.origin
+      }},
+      events: {{
+        onReady: function(ev) {{
+          var dur = 0;
+          try {{ dur = Math.floor(ev.target.getDuration() || 0); }} catch(e) {{}}
+          if (clipStart > 0) {{ try {{ ev.target.seekTo(clipStart, true); }} catch(e) {{}} }}
+          try {{ ev.target.playVideo(); }} catch(e) {{}}
+          if (window.AndroidYt && window.AndroidYt.onReady) {{
+            window.AndroidYt.onReady(dur);
+          }}
+        }},
+        onStateChange: function(ev) {{
+          if (ev.data === YT.PlayerState.ENDED && clipLoop) {{
+            try {{ ytPlayer.seekTo(clipStart, true); ytPlayer.playVideo(); }} catch(e) {{}}
+          }}
+        }},
+        onError: function(ev) {{
+          var el = document.getElementById('err');
+          el.style.display = 'flex';
+          el.innerText = 'Este vídeo do YouTube não permite reprodução incorporada (código ' + ev.data + '). Escolha outro vídeo de futebol ou envie da galeria!';
+        }}
+      }}
+    }});
+  }}
+
+  setInterval(function() {{
+    if (!ytPlayer || !ytPlayer.getCurrentTime) return;
+    try {{
+      var cur = ytPlayer.getCurrentTime() || 0;
+      var dur = Math.floor(ytPlayer.getDuration() || 0);
+      var state = ytPlayer.getPlayerState ? ytPlayer.getPlayerState() : -1;
+      var playing = (state === 1);
+      if (clipLoop && clipEnd > clipStart && playing && cur >= clipEnd) {{
+        ytPlayer.seekTo(clipStart, true);
+      }}
+      if (window.AndroidYt && window.AndroidYt.onTime) {{
+        window.AndroidYt.onTime(Math.floor(cur), dur, playing);
+      }}
+    }} catch(e) {{}}
+  }}, 350);
+
+  window.gkSeek = function(sec) {{
+    if (ytPlayer && ytPlayer.seekTo) {{ ytPlayer.seekTo(sec, true); }}
+  }};
+  window.gkPlay = function() {{
+    if (ytPlayer && ytPlayer.playVideo) {{ ytPlayer.playVideo(); }}
+  }};
+  window.gkPause = function() {{
+    if (ytPlayer && ytPlayer.pauseVideo) {{ ytPlayer.pauseVideo(); }}
+  }};
+  window.gkTogglePlay = function() {{
+    if (!ytPlayer || !ytPlayer.getPlayerState) return;
+    if (ytPlayer.getPlayerState() === 1) ytPlayer.pauseVideo(); else ytPlayer.playVideo();
+  }};
+  window.gkSetSpeed = function(rate) {{
+    lastRate = rate;
+    if (ytPlayer && ytPlayer.setPlaybackRate) {{ ytPlayer.setPlaybackRate(rate); }}
+  }};
+  window.gkSetClip = function(s, e, lp) {{
+    clipStart = s;
+    clipEnd = e;
+    clipLoop = !!lp;
+    if (ytPlayer && ytPlayer.seekTo) {{
+      ytPlayer.seekTo(s, true);
+      ytPlayer.playVideo();
+    }}
+  }};
+</script>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
 
 
 @app.get("/api/training/temp/{filename}")
