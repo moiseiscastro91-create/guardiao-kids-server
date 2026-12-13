@@ -128,11 +128,75 @@ def fetch_youtube_metadata(clean_url: str, yt_id: str) -> dict:
     }
 
 
+def _resolve_instagram_share_url(clean_url: str) -> str:
+    """Resolve links de compartilhamento do app do Instagram (/share/reel/... ou /share/...) para /reel/<CODE>/."""
+    if "instagram.com/share/" not in clean_url.lower():
+        return clean_url
+    import urllib.request
+    try:
+        req = urllib.request.Request(
+            clean_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            final_url = resp.geturl()
+            if final_url and "instagram.com" in final_url.lower():
+                return final_url
+    except Exception:
+        pass
+    return clean_url
+
+
+def _try_download_instagram_embed_mp4(clean_url: str, dest_path: Path) -> tuple[Path | None, str]:
+    """Fallback público via página /embed/captioned/ do Instagram caso o yt-dlp encontre bloqueio."""
+    import html as html_mod
+    import re
+    import urllib.request
+
+    m = re.search(r"instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", clean_url)
+    if not m:
+        return None, ""
+    code = m.group(1)
+    embed_url = f"https://www.instagram.com/p/{code}/embed/captioned/"
+    try:
+        req = urllib.request.Request(
+            embed_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+            },
+        )
+        body = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", errors="ignore")
+        # Procura URL direta de video_url em JSON embutido ou tag <video>
+        candidates = []
+        for pat in (
+            r'"video_url"\s*:\s*"(https:[^"]+)"',
+            r'video_url\\"\s*:\s*\\"(https:[^"\\]+)',
+            r'<video[^>]+src="(https:[^"]+)"',
+        ):
+            for hit in re.findall(pat, body):
+                u = hit.replace("\\u0026", "&").replace("\\/", "/")
+                u = html_mod.unescape(u)
+                if ".mp4" in u or "cdninstagram" in u or "fbcdn" in u:
+                    candidates.append(u)
+        if not candidates:
+            return None, ""
+        vid_url = candidates[0]
+        vreq = urllib.request.Request(vid_url, headers={"User-Agent": "Mozilla/5.0"})
+        raw = urllib.request.urlopen(vreq, timeout=30).read()
+        if len(raw) < 4096:
+            return None, ""
+        dest_path.write_bytes(raw)
+        return dest_path, f"Treino Instagram ({code})"
+    except Exception:
+        return None, ""
+
+
 def download_video_from_link(url: str) -> dict:
     """
     Processa link de vídeo de treino:
     - YouTube (youtube.com / youtu.be / shorts): usa player oficial YouTube Embed isolado (0,2s, nunca dá erro 400 na nuvem!)
-    - Instagram / TikTok / outros links públicos: baixa via yt-dlp e garante MP4 H.264 compatível com Android.
+    - Instagram / TikTok / outros links públicos: baixa via yt-dlp LIMPO (sem sobrescrever User-Agent!) + fallback /embed/ e garante MP4 H.264 compatível com Android.
     """
     import yt_dlp
 
@@ -144,10 +208,15 @@ def download_video_from_link(url: str) -> dict:
     if yt_id:
         return fetch_youtube_metadata(clean_url, yt_id)
 
+    clean_url = _resolve_instagram_share_url(clean_url)
+    is_instagram = "instagram.com" in clean_url.lower()
+
     temp_id = f"raw_{secrets.token_hex(8)}"
     out_tmpl = str(TRAINING_TEMP_DIR / f"{temp_id}.%(ext)s")
     ffmpeg_path = get_ffmpeg_exe()
 
+    # IMPORTANTE: NÃO sobrescrever http_headers/User-Agent aqui!
+    # O extrator de Instagram do yt-dlp depende dos headers nativos dele (User-Agent mobile causa 'empty media response').
     base_opts = {
         "merge_output_format": "mp4",
         "outtmpl": out_tmpl,
@@ -158,17 +227,11 @@ def download_video_from_link(url: str) -> dict:
         "max_filesize": 120 * 1024 * 1024,  # 120 MB máx no download bruto
         "socket_timeout": 25,
         "retries": 2,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-            )
-        },
     }
 
     attempts = [
         {
-            "format": "best[height<=720][ext=mp4][vcodec^=avc1]/best[ext=mp4][vcodec^=avc1]/best[height<=720][ext=mp4]/best[ext=mp4]/bestvideo[height<=720]+bestaudio/best",
+            "format": "best[ext=mp4][vcodec^=avc1]/best[ext=mp4]/bestvideo[ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
         },
         {
             "format": "best",
@@ -177,6 +240,7 @@ def download_video_from_link(url: str) -> dict:
 
     info = None
     downloaded_path = None
+    fallback_title = ""
     last_err: Exception | None = None
 
     for extra in attempts:
@@ -201,13 +265,22 @@ def download_video_from_link(url: str) -> dict:
         except Exception as exc:
             last_err = exc
 
+    # Fallback direto via página pública /embed/captioned/ do Instagram
+    if (downloaded_path is None or not downloaded_path.exists()) and is_instagram:
+        fb_path, fb_title = _try_download_instagram_embed_mp4(clean_url, TRAINING_TEMP_DIR / f"{temp_id}.mp4")
+        if fb_path is not None and fb_path.exists():
+            downloaded_path = fb_path
+            fallback_title = fb_title
+
     if downloaded_path is None or not downloaded_path.exists():
+        err_txt = str(last_err or "")
+        print(f"[training_media] Falha download ({clean_url}): {err_txt[:300]}")
         raise RuntimeError(
-            "O Instagram/TikTok bloqueou o download automático deste link no servidor. "
-            "Use um link do YouTube (funciona na hora!) ou toque em '📱 Vídeo do Celular' para enviar o vídeo da galeria."
+            "Não foi possível baixar este link do Instagram/TikTok no servidor (pode ser conta privada ou bloqueio temporário). "
+            "Use um link do YouTube ou toque em '📱 Do Celular' para enviar o vídeo salvo."
         )
 
-    # Garante MP4 compatível com Android sem travar o servidor:
+    # Garante MP4 H.264/AAC compatível com Android (remove qualquer risco de 'moov atom not found'!):
     if downloaded_path.suffix.lower() != ".mp4" or not is_android_playable_mp4(downloaded_path):
         remux_path = TRAINING_TEMP_DIR / f"{temp_id}_remux.mp4"
         remux_proc = subprocess.run(
@@ -244,11 +317,12 @@ def download_video_from_link(url: str) -> dict:
                     fixed_path.unlink(missing_ok=True)
 
     duration = float((info or {}).get("duration") or 0) or probe_video_duration(downloaded_path)
+    title_out = str((info or {}).get("title") or fallback_title or "Treino de Futebol").strip()[:120]
     return {
         "temp_filename": downloaded_path.name,
         "youtube_id": "",
         "video_mode": "mp4",
-        "title": str((info or {}).get("title") or "Treino de Futebol").strip()[:120],
+        "title": title_out,
         "duration_seconds": round(duration, 2),
         "source_url": clean_url,
     }
